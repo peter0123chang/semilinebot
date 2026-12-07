@@ -6,13 +6,24 @@ Downloads every file under a website subdirectory, such as `https://example.com/
 - Stays inside the starting subdirectory and skips links that point anywhere else.
 - Saves files in the same folder layout they have on the server.
 - Supports HTTP Basic or Digest login.
-- Options: maximum link depth, a list of file extensions to keep, saving the HTML pages too, and checking the SSL certificate.
+- Options: maximum link depth, a list of file extensions to keep, saving HTML pages (on by default), and checking the SSL certificate.
 - The window stays usable while it runs. It shows a log, file counts and a Stop button.
 - Files are saved to a `web_tree_backup` folder by default. You can choose another folder with Browse.
 - A tree panel shows the backup's folders and files, with each item's size and full local path. It fills in live as files download.
   - **Show backup tree** re-reads the backup folder from disk.
   - Click an item to see its full path. Double-click to open its folder.
   - **Open folder** opens the backup folder in your file manager.
+
+## Sites with a login web page
+
+User and Password only work for HTTP Basic or Digest login, the browser's own pop-up box. Many sites use a sign-in web page instead. For those:
+
+1. Log in to the site in your browser.
+2. Open the developer tools (F12), go to **Network**, and reload the page.
+3. Click the page's request, find the **Cookie** request header, and copy its value.
+4. Paste it into the **Cookie** field and start the crawl.
+
+The log shows a `[LOGIN?]` message when the start page redirects to a login page or contains a password box.
 
 ## Install and run
 

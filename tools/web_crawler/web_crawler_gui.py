@@ -27,7 +27,8 @@ from urllib.parse import unquote, urldefrag, urljoin, urlparse
 import requests
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
-USER_AGENT = "SubdirCrawler/1.0 (+python-requests)"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 CHUNK_SIZE = 64 * 1024
 
 
@@ -59,9 +60,9 @@ class SubdirCrawler:
     """
 
     def __init__(self, base_url, out_dir, username="", password="",
-                 auth_type="basic", max_depth=10, save_html=False,
+                 auth_type="basic", max_depth=10, save_html=True,
                  extensions=None, verify_ssl=True, delay=0.0,
-                 log=print, progress=None, on_file=None):
+                 log=print, progress=None, on_file=None, cookie=""):
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
         # Make sure the base ends with '/' so it acts as a directory prefix.
@@ -86,6 +87,9 @@ class SubdirCrawler:
         self.session = requests.Session()
         self.session.headers["User-Agent"] = USER_AGENT
         self.session.verify = verify_ssl
+        if cookie.strip():
+            # Session cookie copied from a browser, for sites with a login web page.
+            self.session.headers["Cookie"] = cookie.strip()
         if username:
             if auth_type == "digest":
                 self.session.auth = HTTPDigestAuth(username, password)
@@ -166,6 +170,15 @@ class SubdirCrawler:
             self.progress(self.files_saved, self.bytes_saved, len(todo))
             try:
                 resp = self.session.get(url, stream=True, timeout=30)
+            except requests.TooManyRedirects:
+                self.errors += 1
+                self.log(f"[ERROR] {url}: endless redirects.")
+                if depth == 0:
+                    self.log("[LOGIN?] Endless redirects on the start page usually mean the site "
+                             "wants a login web page or a cookie. Log in with your browser and "
+                             "paste its Cookie header into the Cookie field.")
+                    break
+                continue
             except requests.RequestException as exc:
                 self.errors += 1
                 self.log(f"[ERROR] {url}: {exc}")
@@ -181,11 +194,20 @@ class SubdirCrawler:
                 if resp.status_code >= 400:
                     self.errors += 1
                     self.log(f"[HTTP {resp.status_code}] {url}")
+                    if depth == 0 and resp.status_code == 403:
+                        self.log("[HINT] The server refused the start page (403). It may need a "
+                                 "login web page (use the Cookie field) or block automated tools.")
                     continue
 
                 final_url = resp.url
                 if not self._in_scope(final_url):
                     self.log(f"[SKIP] redirected out of scope: {final_url}")
+                    if depth == 0:
+                        self.log("[LOGIN?] The start page redirected away from the folder, usually "
+                                 "to a login page. This site likely uses a login web page, which "
+                                 "User/Password (HTTP Basic/Digest) cannot fill in. Log in with "
+                                 "your browser, copy its Cookie header into the Cookie field, "
+                                 "and start again.")
                     continue
 
                 ctype = resp.headers.get("Content-Type", "").lower()
@@ -194,6 +216,10 @@ class SubdirCrawler:
                 try:
                     if is_html:
                         body = resp.content
+                        if depth == 0 and re.search(rb'type\s*=\s*["\']?password', body, re.I):
+                            self.log("[LOGIN?] The start page contains a password box, so it is "
+                                     "probably a login page, not the content. Log in with your "
+                                     "browser and paste its Cookie header into the Cookie field.")
                         if depth < self.max_depth:
                             parser = LinkExtractor()
                             try:
@@ -205,7 +231,7 @@ class SubdirCrawler:
                                 if nxt and nxt not in seen and self._in_scope(nxt):
                                     seen.add(nxt)
                                     todo.append((nxt, depth + 1))
-                        if self.save_html:
+                        if self.save_html and self._wanted_ext(final_url):
                             path = self._local_path(final_url, True)
                             os.makedirs(os.path.dirname(path), exist_ok=True)
                             with open(path, "wb") as fh:
@@ -215,7 +241,8 @@ class SubdirCrawler:
                             self.on_file(path, final_url, len(body))
                             self.log(f"[PAGE] {url}")
                         else:
-                            self.log(f"[SCAN] {url}")
+                            self.log(f"[SCAN] {url}  (page not saved: 'Save HTML pages' is off "
+                                     f"or its type is not in the extension list)")
                     else:
                         if not self._wanted_ext(final_url):
                             self.log(f"[SKIP] extension filter: {url}")
@@ -236,6 +263,10 @@ class SubdirCrawler:
                 time.sleep(self.delay)
 
         self.progress(self.files_saved, self.bytes_saved, len(todo))
+        if self.files_saved == 0 and not self.stop_event.is_set():
+            self.log("[HINT] Nothing was saved. Check the messages above: a login page, "
+                     "a 401/403 error, 'Save HTML pages' turned off, or an extension "
+                     "list that matches no files (add htm,html for web pages).")
         status = "Stopped by user" if self.stop_event.is_set() else "Finished"
         self.log(f"{status}: {self.files_saved} file(s), "
                  f"{human_size(self.bytes_saved)}, {self.errors} error(s).")
@@ -288,7 +319,8 @@ def main():
             self.auth = tk.StringVar(value="basic")
             self.depth = tk.IntVar(value=10)
             self.exts = tk.StringVar()
-            self.save_html = tk.BooleanVar(value=False)
+            self.save_html = tk.BooleanVar(value=True)
+            self.cookie = tk.StringVar()
             self.verify = tk.BooleanVar(value=True)
 
             r = 0
@@ -316,8 +348,12 @@ def main():
                         width=5).grid(row=0, column=3, padx=(2, 12))
             ttk.Label(opts, text="Only extensions (e.g. pdf,zip):").grid(row=0, column=4, sticky="w")
             ttk.Entry(opts, textvariable=self.exts, width=16).grid(row=0, column=5, padx=2)
-            ttk.Checkbutton(opts, text="Also save HTML pages",
+            ttk.Checkbutton(opts, text="Save HTML pages (.htm/.html)",
                             variable=self.save_html).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            ttk.Label(opts, text="Cookie (optional, for sites with a login web page):").grid(
+                row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+            ttk.Entry(opts, textvariable=self.cookie, show="•").grid(
+                row=2, column=4, columnspan=2, sticky="ew", pady=(4, 0))
             ttk.Checkbutton(opts, text="Verify SSL certificate",
                             variable=self.verify).grid(row=1, column=3, columnspan=3, sticky="w", pady=(4, 0))
             r += 1
@@ -480,7 +516,7 @@ def main():
             if not url:
                 messagebox.showerror("Missing URL", "Please enter the web URL.")
                 return
-            if not self.user.get().strip() or not self.pw.get():
+            if (not self.user.get().strip() or not self.pw.get()) and not self.cookie.get().strip():
                 if not messagebox.askyesno("No login",
                                            "User or password is empty. Continue without login?"):
                     return
@@ -495,6 +531,7 @@ def main():
                     log=lambda m: self.msgs.put(("log", m)),
                     progress=lambda f, b, q: self.msgs.put(("prog", (f, b, q))),
                     on_file=lambda p, u, s: self.msgs.put(("file", (p, u, s))),
+                    cookie=self.cookie.get(),
                 )
             except (ValueError, tk.TclError) as exc:
                 messagebox.showerror("Invalid input", str(exc))
