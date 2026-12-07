@@ -1,5 +1,34 @@
 # Web Subdirectory Crawler (Python GUI)
 
+There are two programs:
+
+| Program | Window | Needs |
+|---|---|---|
+| `web_crawler_browser.py` | **Crawler and a built-in web browser in one window** (recommended) | `pip install PySide6 requests` |
+| `web_crawler_gui.py` | Crawler only (Tkinter) | `pip install requests` |
+
+Both share the same crawler and the same `web_crawler.ini`.
+
+## web_crawler_browser.py: crawler and web browser in one window
+
+The settings, the web_tree_backup tree and the log are on the left. A real web browser (Chromium) is on the right.
+
+1. Enter **Web URL**, **User** and **Password**, then click **1. Open in browser**.
+2. The browser opens the site. On a login page the bar turns orange. With **Auto-fill login** on, your user name and password are typed in and submitted for you. You can also log in by hand, which works for company or Microsoft logins with phone confirmation.
+3. When the browser shows the page you want, the bar turns **green**: "✔ Logged in - this page can be backed up". A **red** bar means the page did not load (network, proxy or address problem).
+4. Click **2. Back up from this page**. The crawler takes over the browser's login (its cookies) and fetches the same page. A window shows what the crawler received next to what the browser shows ("Same page? ✔ Yes"), with the folder to back up and the page text.
+5. Click **Correct page – start crawl**. Files appear in the web_tree_backup tree. Double-click a file to view the backup copy in the browser.
+
+You can browse to another topic first. In the Eclipse help viewer (`index.jsp#topic/...`), the topic shown is the one that gets backed up.
+
+The browser keeps nothing on disk. Each time you start the program it logs in again, which auto-fill does for you.
+
+Install: `pip install PySide6 requests truststore`. `truststore` is optional: it makes Python trust the same certificates as your browser, which fixes "certificate verify failed" on company networks.
+
+---
+
+## web_crawler_gui.py (Tkinter)
+
 Downloads every file under a website subdirectory, such as `https://example.com/files/reports/`. It needs a user name, a password and the web URL.
 
 - Follows links in HTML pages and directory listings (Apache, nginx, IIS).

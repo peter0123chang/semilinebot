@@ -32,6 +32,14 @@ from urllib.parse import unquote, urldefrag, urljoin, urlparse
 import requests
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
+try:
+    # Use the operating system's certificate store (like a web browser does).
+    # Fixes "certificate verify failed" on company networks that inspect HTTPS.
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:  # optional: pip install truststore
+    pass
+
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 CHUNK_SIZE = 64 * 1024
@@ -653,7 +661,9 @@ def browser_login(url, done, cancel, verify_ssl=True):
 def eclipse_topic_url(url):
     """Eclipse help frame URL (index.jsp?topic=/plugin/page.htm) -> the topic page."""
     p = urlparse(url)
-    m = re.search(r"(?:^|&)topic=([^&]+)", p.query)
+    # The topic is in the query (?topic=...) or, in newer help viewers, after '#'.
+    m = re.search(r"(?:^|&)topic=([^&]+)", p.query) or \
+        re.match(r"topic[=/]([^&]+)", p.fragment)   # "#topic=/x" or "#topic/x"
     if p.path.endswith("/index.jsp") and m:
         topic = unquote(m.group(1)).lstrip("/")
         return f"{p.scheme}://{p.netloc}{p.path.rsplit('/', 1)[0]}/topic/{topic}"
