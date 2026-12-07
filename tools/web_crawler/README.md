@@ -8,6 +8,11 @@ Downloads every file under a website subdirectory, such as `https://example.com/
 - Supports HTTP Basic or Digest login.
 - Options: maximum link depth, a list of file extensions to keep, saving the HTML pages too, and checking the SSL certificate.
 - The window stays usable while it runs. It shows a log, file counts and a Stop button.
+- Files are saved to a `web_tree_backup` folder by default. You can choose another folder with Browse.
+- A tree panel shows the backup's folders and files, with each item's size and full local path. It fills in live as files download.
+  - **Show backup tree** re-reads the backup folder from disk.
+  - Click an item to see its full path. Double-click to open its folder.
+  - **Open folder** opens the backup folder in your file manager.
 
 ## Install and run
 

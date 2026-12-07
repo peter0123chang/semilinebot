@@ -55,12 +55,13 @@ class SubdirCrawler:
 
     `log`      - callable(str) for status messages
     `progress` - callable(downloaded_files, bytes, queued) for counters
+    `on_file`  - callable(local_path, url, size) after each file is saved
     """
 
     def __init__(self, base_url, out_dir, username="", password="",
                  auth_type="basic", max_depth=10, save_html=False,
                  extensions=None, verify_ssl=True, delay=0.0,
-                 log=print, progress=None):
+                 log=print, progress=None, on_file=None):
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
         # Make sure the base ends with '/' so it acts as a directory prefix.
@@ -79,6 +80,7 @@ class SubdirCrawler:
         self.delay = delay
         self.log = log
         self.progress = progress or (lambda *a: None)
+        self.on_file = on_file or (lambda *a: None)
         self.stop_event = threading.Event()
 
         self.session = requests.Session()
@@ -210,6 +212,7 @@ class SubdirCrawler:
                                 fh.write(body)
                             self.files_saved += 1
                             self.bytes_saved += len(body)
+                            self.on_file(path, final_url, len(body))
                             self.log(f"[PAGE] {url}")
                         else:
                             self.log(f"[SCAN] {url}")
@@ -223,6 +226,7 @@ class SubdirCrawler:
                             break
                         self.files_saved += 1
                         self.bytes_saved += size
+                        self.on_file(path, final_url, size)
                         self.log(f"[FILE] {url}  ({human_size(size)})")
                 except (OSError, ValueError, requests.RequestException) as exc:
                     self.errors += 1
@@ -249,23 +253,29 @@ def human_size(n):
 # GUI
 # --------------------------------------------------------------------------
 def main():
+    import subprocess
+    import sys
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     from tkinter.scrolledtext import ScrolledText
 
+    DEFAULT_BACKUP = os.path.join(os.getcwd(), "web_tree_backup")
+
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
-            self.title("Web Subdirectory Crawler")
-            self.geometry("820x600")
-            self.minsize(640, 460)
+            self.title("Web Subdirectory Crawler - web_tree_backup")
+            self.geometry("1000x720")
+            self.minsize(760, 560)
             self.msgs = queue.Queue()
             self.worker = None
             self.crawler = None
+            self.nodes = {}  # relative dir path -> tree item id
             self._build()
             self.after(100, self._poll)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        # ---------------------------------------------------------- layout
         def _build(self):
             frm = ttk.Frame(self, padding=10)
             frm.pack(fill="both", expand=True)
@@ -274,7 +284,7 @@ def main():
             self.url = tk.StringVar()
             self.user = tk.StringVar()
             self.pw = tk.StringVar()
-            self.out = tk.StringVar(value=os.path.join(os.getcwd(), "downloads"))
+            self.out = tk.StringVar(value=DEFAULT_BACKUP)
             self.auth = tk.StringVar(value="basic")
             self.depth = tk.IntVar(value=10)
             self.exts = tk.StringVar()
@@ -291,7 +301,7 @@ def main():
             ttk.Label(frm, text="Password:").grid(row=r, column=0, sticky="w", pady=3)
             ttk.Entry(frm, textvariable=self.pw, show="•").grid(row=r, column=1, columnspan=2, sticky="ew")
             r += 1
-            ttk.Label(frm, text="Save to:").grid(row=r, column=0, sticky="w", pady=3)
+            ttk.Label(frm, text="Backup folder:").grid(row=r, column=0, sticky="w", pady=3)
             ttk.Entry(frm, textvariable=self.out).grid(row=r, column=1, sticky="ew")
             ttk.Button(frm, text="Browse…", command=self._browse).grid(row=r, column=2, padx=(5, 0))
             r += 1
@@ -318,7 +328,8 @@ def main():
             self.start_btn.pack(side="left")
             self.stop_btn = ttk.Button(btns, text="Stop", command=self._stop, state="disabled")
             self.stop_btn.pack(side="left", padx=6)
-            ttk.Button(btns, text="Clear log", command=lambda: self.log.delete("1.0", "end")).pack(side="left")
+            ttk.Button(btns, text="Show backup tree", command=self._load_tree).pack(side="left")
+            ttk.Button(btns, text="Open folder", command=self._open_folder).pack(side="left", padx=6)
             self.status = ttk.Label(btns, text="Idle")
             self.status.pack(side="right")
             r += 1
@@ -327,37 +338,168 @@ def main():
             self.bar.grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
             r += 1
 
-            self.log = ScrolledText(frm, height=18, font=("Consolas", 9))
-            self.log.grid(row=r, column=0, columnspan=3, sticky="nsew")
+            # Backup tree (top) and log (bottom), resizable.
+            pane = ttk.PanedWindow(frm, orient="vertical")
+            pane.grid(row=r, column=0, columnspan=3, sticky="nsew")
             frm.rowconfigure(r, weight=1)
 
+            tree_box = ttk.LabelFrame(pane, text="web_tree_backup: paths and files", padding=4)
+            tree_box.columnconfigure(0, weight=1)
+            tree_box.rowconfigure(1, weight=1)
+            self.root_lbl = ttk.Label(tree_box, text="", foreground="#555")
+            self.root_lbl.grid(row=0, column=0, columnspan=2, sticky="w")
+            self.tree = ttk.Treeview(tree_box, columns=("size", "path"), selectmode="browse")
+            self.tree.heading("#0", text="Name")
+            self.tree.heading("size", text="Size")
+            self.tree.heading("path", text="Local path")
+            self.tree.column("#0", width=260, stretch=False)
+            self.tree.column("size", width=90, anchor="e", stretch=False)
+            self.tree.column("path", width=500)
+            ysb = ttk.Scrollbar(tree_box, orient="vertical", command=self.tree.yview)
+            self.tree.configure(yscrollcommand=ysb.set)
+            self.tree.grid(row=1, column=0, sticky="nsew")
+            ysb.grid(row=1, column=1, sticky="ns")
+            self.tree.bind("<<TreeviewSelect>>", self._on_select)
+            self.tree.bind("<Double-1>", self._on_double)
+            self.sel_lbl = ttk.Label(tree_box, text="Select an item to see its full path.")
+            self.sel_lbl.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            pane.add(tree_box, weight=3)
+
+            log_box = ttk.LabelFrame(pane, text="Log", padding=4)
+            self.log = ScrolledText(log_box, height=8, font=("Consolas", 9))
+            self.log.pack(fill="both", expand=True)
+            pane.add(log_box, weight=1)
+
+            self._reset_tree()
+            self._load_tree()
+
+        # ---------------------------------------------------- backup tree
+        def _backup_root(self):
+            return os.path.abspath(self.out.get().strip() or DEFAULT_BACKUP)
+
+        def _reset_tree(self):
+            self.tree.delete(*self.tree.get_children())
+            root = self._backup_root()
+            self.nodes = {"": self.tree.insert(
+                "", "end", text=os.path.basename(root) or root,
+                values=("", root), open=True)}
+            self.root_lbl["text"] = f"Root: {root}"
+
+        def _dir_node(self, rel_dir):
+            """Return (creating if needed) the tree item for a relative folder."""
+            if rel_dir in self.nodes:
+                return self.nodes[rel_dir]
+            parent_rel, name = os.path.split(rel_dir)
+            parent = self._dir_node(parent_rel)
+            item = self.tree.insert(parent, "end", text=f"📁 {name}",
+                                    values=("", os.path.join(self._backup_root(), rel_dir)),
+                                    open=True)
+            self.nodes[rel_dir] = item
+            return item
+
+        def _add_file(self, local_path, size, url=""):
+            rel = os.path.relpath(os.path.abspath(local_path), self._backup_root())
+            if rel.startswith(".."):
+                return
+            rel_dir, name = os.path.split(rel)
+            parent = self._dir_node(rel_dir)
+            ap = os.path.abspath(local_path)
+            for child in self.tree.get_children(parent):  # update if re-downloaded
+                if self.tree.set(child, "path") == ap:
+                    self.tree.set(child, "size", human_size(size))
+                    return
+            item = self.tree.insert(parent, "end", text=f"📄 {name}",
+                                    values=(human_size(size), ap))
+            if url:
+                self.tree.see(item)
+
+        def _load_tree(self):
+            """Scan the backup folder on disk and display every path and file."""
+            self._reset_tree()
+            root = self._backup_root()
+            if not os.path.isdir(root):
+                self.root_lbl["text"] = f"Root: {root}   (not created yet)"
+                return
+            count = total = 0
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames.sort()
+                rel_dir = os.path.relpath(dirpath, root)
+                self._dir_node("" if rel_dir == "." else rel_dir)
+                for fn in sorted(filenames):
+                    if fn.endswith(".part"):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        size = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    self._add_file(fp, size)
+                    count += 1
+                    total += size
+            self.root_lbl["text"] = f"Root: {root}   ({count} file(s), {human_size(total)})"
+
+        def _on_select(self, _event):
+            sel = self.tree.selection()
+            if sel:
+                self.sel_lbl["text"] = self.tree.set(sel[0], "path")
+
+        def _on_double(self, _event):
+            sel = self.tree.selection()
+            if sel:
+                path = self.tree.set(sel[0], "path")
+                self._open_path(path if os.path.isdir(path) else os.path.dirname(path))
+
+        def _open_folder(self):
+            root = self._backup_root()
+            if os.path.isdir(root):
+                self._open_path(root)
+            else:
+                messagebox.showinfo("Not found", f"{root} does not exist yet.")
+
+        @staticmethod
+        def _open_path(path):
+            try:
+                if sys.platform.startswith("win"):
+                    os.startfile(path)  # noqa: S606 (Windows only)
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", path])
+                else:
+                    subprocess.Popen(["xdg-open", path])
+            except OSError as exc:
+                messagebox.showerror("Cannot open", str(exc))
+
+        # ---------------------------------------------------------- crawl
         def _browse(self):
             d = filedialog.askdirectory(initialdir=self.out.get() or os.getcwd())
             if d:
                 self.out.set(d)
+                self._load_tree()
 
         def _start(self):
             url = self.url.get().strip()
             if not url:
                 messagebox.showerror("Missing URL", "Please enter the web URL.")
                 return
-            if not self.out.get().strip():
-                messagebox.showerror("Missing folder", "Please choose an output folder.")
-                return
+            if not self.user.get().strip() or not self.pw.get():
+                if not messagebox.askyesno("No login",
+                                           "User or password is empty. Continue without login?"):
+                    return
             exts = [e.strip() for e in self.exts.get().split(",") if e.strip()]
             try:
                 self.crawler = SubdirCrawler(
-                    url, self.out.get().strip(),
-                    username=self.user.get(), password=self.pw.get(),
+                    url, self._backup_root(),
+                    username=self.user.get().strip(), password=self.pw.get(),
                     auth_type=self.auth.get(), max_depth=int(self.depth.get()),
                     save_html=self.save_html.get(), extensions=exts,
                     verify_ssl=self.verify.get(),
                     log=lambda m: self.msgs.put(("log", m)),
                     progress=lambda f, b, q: self.msgs.put(("prog", (f, b, q))),
+                    on_file=lambda p, u, s: self.msgs.put(("file", (p, u, s))),
                 )
             except (ValueError, tk.TclError) as exc:
                 messagebox.showerror("Invalid input", str(exc))
                 return
+            self._load_tree()  # show what is already in the backup
             self.start_btn["state"] = "disabled"
             self.stop_btn["state"] = "normal"
             self.bar.start(12)
@@ -383,6 +525,9 @@ def main():
                     if kind == "log":
                         self.log.insert("end", data + "\n")
                         self.log.see("end")
+                    elif kind == "file":
+                        path, url, size = data
+                        self._add_file(path, size, url)
                     elif kind == "prog":
                         f, b, q = data
                         self.status["text"] = f"Files: {f}   Size: {human_size(b)}   Queued: {q}"
@@ -390,6 +535,7 @@ def main():
                         self.bar.stop()
                         self.start_btn["state"] = "normal"
                         self.stop_btn["state"] = "disabled"
+                        self._load_tree()  # final, sorted view of the backup
             except queue.Empty:
                 pass
             self.after(100, self._poll)
