@@ -8,13 +8,17 @@ It follows links in HTML pages (including Apache/nginx/IIS directory
 listings) but never leaves the starting subdirectory, and recreates the
 remote folder structure on disk.
 
-Authentication: HTTP Basic, HTTP Digest, or none.
+Login: automatic (HTTP Basic/Digest challenges, Auth0 and HTML login pages),
+forced HTTP Basic/Digest, or a Cookie copied from a browser.
+Settings, user and password are kept in web_crawler.ini next to this file.
 
 Requirements:  Python 3.8+, tkinter (bundled with most Python installs),
                requests  (pip install requests)
 Run:           python web_crawler_gui.py
 """
 
+import base64
+import json
 import os
 import queue
 import re
@@ -30,6 +34,8 @@ from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 CHUNK_SIZE = 64 * 1024
+LOGIN_HINT = ("Log in with your browser, copy the Cookie request header of a help page "
+              "(F12 > Network) into the Cookie field, and start again.")
 
 
 # --------------------------------------------------------------------------
@@ -50,17 +56,41 @@ class LinkExtractor(HTMLParser):
                 self.links.append(value.strip())
 
 
+class FormExtractor(HTMLParser):
+    """Collects <form> elements with their action, method and input fields."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self.forms.append({"action": a.get("action") or "",
+                               "method": (a.get("method") or "get").lower(),
+                               "inputs": []})
+        elif tag == "input" and self.forms:
+            self.forms[-1]["inputs"].append({"name": a.get("name") or "",
+                                             "type": (a.get("type") or "text").lower(),
+                                             "value": a.get("value") or ""})
+
+
 class SubdirCrawler:
     """
     Breadth-first crawler restricted to one URL prefix.
 
+    Login (auth_type):
+      "auto"   - answers HTTP Basic/Digest challenges, and fills in web login
+                 pages (Auth0 hosted login and plain HTML login forms).
+      "basic" / "digest" - always send that HTTP login.
+    `cookie`   - optional "name=value; name2=value2" copied from a browser.
     `log`      - callable(str) for status messages
     `progress` - callable(downloaded_files, bytes, queued) for counters
     `on_file`  - callable(local_path, url, size) after each file is saved
     """
 
     def __init__(self, base_url, out_dir, username="", password="",
-                 auth_type="basic", max_depth=10, save_html=True,
+                 auth_type="auto", max_depth=10, save_html=True,
                  extensions=None, verify_ssl=True, delay=0.0,
                  log=print, progress=None, on_file=None, cookie=""):
         if not base_url.lower().startswith(("http://", "https://")):
@@ -73,7 +103,8 @@ class SubdirCrawler:
             if "." not in last:
                 base_url += "/"
         self.start_url = base_url
-        self.prefix = base_url if base_url.endswith("/") else base_url.rsplit("/", 1)[0] + "/"
+        prefix = base_url if base_url.endswith("/") else base_url.rsplit("/", 1)[0] + "/"
+        self.prefixes = [prefix]  # grows if the site redirects to another host name
         self.out_dir = out_dir
         self.max_depth = max_depth
         self.save_html = save_html
@@ -83,22 +114,31 @@ class SubdirCrawler:
         self.progress = progress or (lambda *a: None)
         self.on_file = on_file or (lambda *a: None)
         self.stop_event = threading.Event()
+        self.username = username
+        self.password = password
+        self.auth_type = auth_type
 
         self.session = requests.Session()
         self.session.headers["User-Agent"] = USER_AGENT
         self.session.verify = verify_ssl
-        if cookie.strip():
-            # Session cookie copied from a browser, for sites with a login web page.
-            self.session.headers["Cookie"] = cookie.strip()
-        if username:
-            if auth_type == "digest":
-                self.session.auth = HTTPDigestAuth(username, password)
-            else:
-                self.session.auth = HTTPBasicAuth(username, password)
+        # Browser cookies go into the cookie jar (not a fixed header) so they
+        # survive redirects to other host names.
+        for part in cookie.split(";"):
+            if "=" in part:
+                name, value = part.split("=", 1)
+                self.session.cookies.set(name.strip(), value.strip())
+        if username and auth_type == "digest":
+            self.session.auth = HTTPDigestAuth(username, password)
+        elif username and auth_type == "basic":
+            self.session.auth = HTTPBasicAuth(username, password)
 
         self.files_saved = 0
         self.bytes_saved = 0
         self.errors = 0
+
+    @property
+    def prefix(self):
+        return self.prefixes[-1]
 
     # -- helpers -----------------------------------------------------------
     def stop(self):
@@ -114,8 +154,14 @@ class SubdirCrawler:
             return None
         return url
 
+    def _match_prefix(self, url):
+        for pre in self.prefixes:
+            if url.startswith(pre) or url == pre.rstrip("/"):
+                return pre
+        return None
+
     def _in_scope(self, url):
-        return url.startswith(self.prefix) or url == self.prefix.rstrip("/")
+        return self._match_prefix(url) is not None
 
     def _wanted_ext(self, url):
         if not self.extensions:
@@ -124,7 +170,8 @@ class SubdirCrawler:
         return "." in name and name.rsplit(".", 1)[-1].lower() in self.extensions
 
     def _local_path(self, url, is_html):
-        rel = url[len(self.prefix):] if url.startswith(self.prefix) else ""
+        pre = self._match_prefix(url)
+        rel = url[len(pre):] if pre else ""
         rel = urlparse(rel).path  # drop query string
         parts = [unquote(p) for p in rel.split("/") if p not in ("", ".", "..")]
         # Sanitize characters illegal on Windows.
@@ -155,6 +202,163 @@ class SubdirCrawler:
         os.replace(tmp, path)
         return size
 
+    # -- login -------------------------------------------------------------
+    def _http_auth_retry(self, resp, url):
+        """On a 401 in auto mode, answer the server's Basic/Digest challenge."""
+        challenge = resp.headers.get("WWW-Authenticate", "").lower()
+        if not self.username or self.auth_type != "auto" or not challenge:
+            return resp
+        if challenge.startswith("digest"):
+            self.session.auth = HTTPDigestAuth(self.username, self.password)
+            self.log("[LOGIN] Server asks for HTTP Digest login; sending user/password.")
+        else:
+            self.session.auth = HTTPBasicAuth(self.username, self.password)
+            self.log("[LOGIN] Server asks for HTTP Basic login; sending user/password.")
+        resp.close()
+        return self.session.get(url, stream=True, timeout=30)
+
+    def _auth0_login(self, resp):
+        """Log in through an Auth0 hosted login page (classic Lock widget)."""
+        m = re.search(r"atob\('([A-Za-z0-9+/=]+)'\)", resp.text)
+        if not m:
+            return None
+        cfg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+        domain = cfg.get("auth0Domain") or urlparse(resp.url).netloc
+        base = f"https://{domain}"
+        params = dict(cfg.get("internalOptions") or cfg.get("extraParams") or {})
+
+        # Which login connections does this site offer?
+        connection = cfg.get("connection")
+        if not connection:
+            try:
+                url = (cfg.get("clientConfigurationBaseUrl") or base + "/").rstrip("/") \
+                    + f"/client/{cfg['clientID']}.js"
+                js = self.session.get(url, timeout=30).text
+                client = json.loads(re.search(r"setClient\((.*)\)", js, re.S).group(1))
+            except Exception:  # config not reachable: assume the default database login
+                client = {"strategies": []}
+            email_domain = self.username.rsplit("@", 1)[-1].lower()
+            for strategy in client.get("strategies", []):
+                for conn in strategy.get("connections", []):
+                    aliases = [d.lower() for d in (conn.get("domain_aliases") or [])]
+                    if strategy["name"] != "auth0" and email_domain in aliases:
+                        self.log(f"[LOGIN] '{email_domain}' accounts sign in through the company "
+                                 f"login ({conn['name']}), which needs a browser. " + LOGIN_HINT)
+                        return None
+                    if strategy["name"] == "auth0" and not connection:
+                        connection = conn["name"]
+            connection = connection or "Username-Password-Authentication"
+
+        self.log(f"[LOGIN] Signing in at {domain} as {self.username} ...")
+        payload = dict(params)
+        payload.update({
+            "client_id": cfg["clientID"],
+            "redirect_uri": cfg.get("callbackURL"),
+            "tenant": cfg.get("auth0Tenant"),
+            "connection": connection,
+            "username": self.username,
+            "password": self.password,
+            "popup_options": {},
+            "sso": True,
+        })
+        r = self.session.post(base + "/usernamepassword/login", json=payload, timeout=30,
+                              headers={"Origin": base, "Referer": resp.url})
+        if r.status_code != 200:
+            try:
+                err = r.json()
+                msg = err.get("description") or err.get("message") or err.get("code") or r.text
+            except ValueError:
+                msg = r.text[:200]
+            self.log(f"[LOGIN] Sign-in refused (HTTP {r.status_code}): {msg}")
+            return None
+        return self._submit_hidden_form(r)
+
+    def _submit_hidden_form(self, resp):
+        """Submit the auto-posting form a login server returns after sign-in."""
+        fx = FormExtractor()
+        fx.feed(resp.text)
+        if not fx.forms:
+            self.log("[LOGIN] Unexpected reply after sign-in (no form to continue).")
+            return None
+        form = fx.forms[0]
+        data = {i["name"]: i["value"] for i in form["inputs"] if i["name"]}
+        action = urljoin(resp.url, form["action"])
+        return self.session.post(action, data=data, stream=True, timeout=60)
+
+    def _html_form_login(self, resp):
+        """Fill in a plain HTML login form (a form with a password box)."""
+        fx = FormExtractor()
+        fx.feed(resp.text)
+        for form in fx.forms:
+            types = [i["type"] for i in form["inputs"]]
+            if "password" not in types:
+                continue
+            data = {}
+            user_set = False
+            for i in form["inputs"]:
+                if not i["name"] or i["type"] in ("submit", "button", "image", "reset"):
+                    continue
+                if i["type"] == "password":
+                    data[i["name"]] = self.password
+                elif not user_set and i["type"] in ("text", "email"):
+                    data[i["name"]] = self.username
+                    user_set = True
+                elif i["type"] in ("checkbox", "radio"):
+                    continue
+                else:
+                    data[i["name"]] = i["value"]
+            action = urljoin(resp.url, form["action"]) if form["action"] else resp.url
+            self.log(f"[LOGIN] Submitting login form at {urlparse(action).netloc} ...")
+            if form["method"] == "post":
+                return self.session.post(action, data=data, stream=True, timeout=60)
+            return self.session.get(action, params=data, stream=True, timeout=60)
+        return None
+
+    def _login_if_needed(self, resp):
+        """If `resp` is a login page, sign in and return the page after login."""
+        ctype = resp.headers.get("Content-Type", "").lower()
+        if "html" not in ctype or self._in_scope(resp.url):
+            return resp
+        text = resp.text
+        is_auth0 = "Auth0Lock" in text or "auth0" in text.lower() and "atob(" in text
+        has_password = re.search(r'type\s*=\s*["\']?password', text, re.I)
+        if not (is_auth0 or has_password):
+            return resp
+        if not self.username:
+            self.log("[LOGIN] The site shows a login page. Enter User and Password "
+                     "(or a Cookie) and start again.")
+            return resp
+        after = self._auth0_login(resp) if is_auth0 else self._html_form_login(resp)
+        if after is None:
+            return resp
+        if after.status_code < 400 and self._is_content(after):
+            self.log("[LOGIN] Signed in.")
+        else:
+            self.log(f"[LOGIN] Still not on the help pages after sign-in "
+                     f"(ended at {after.url}). Check user and password. " + LOGIN_HINT)
+        return after
+
+    def _is_content(self, resp):
+        """True if `resp` landed in (or next to) the folder we crawl."""
+        return self._in_scope(resp.url) or self._same_path_other_host(resp.url)
+
+    def _same_path_other_host(self, url):
+        """True if `url` is the start folder on another host (e.g. www -> ai)."""
+        start_path = urlparse(self.prefixes[0]).path
+        return urlparse(url).path.startswith(start_path)
+
+    @staticmethod
+    def _forward_target(body, page_url):
+        """URL of a <meta http-equiv="refresh"> forward in a small stub page."""
+        if len(body) > 4000:
+            return None
+        m = re.search(rb'<meta[^>]+http-equiv\s*=\s*["\']?refresh[^>]*content\s*=\s*'
+                      rb'["\']?\s*\d+\s*;\s*url\s*=\s*([^"\'>]+)', body, re.I)
+        if not m:
+            return None
+        target = urldefrag(urljoin(page_url, m.group(1).decode("utf-8", "replace").strip()))[0]
+        return target if target != page_url else None
+
     # -- main loop ---------------------------------------------------------
     def run(self):
         os.makedirs(self.out_dir, exist_ok=True)
@@ -164,19 +368,23 @@ class SubdirCrawler:
 
         todo = deque([(self.start_url, 0)])
         seen = {self.start_url}
+        done = set()  # final URLs already processed (after redirects)
 
         while todo and not self.stop_event.is_set():
             url, depth = todo.popleft()
             self.progress(self.files_saved, self.bytes_saved, len(todo))
             try:
                 resp = self.session.get(url, stream=True, timeout=30)
+                if resp.status_code == 401:
+                    resp = self._http_auth_retry(resp, url)
+                if depth == 0:
+                    resp = self._login_if_needed(resp)
             except requests.TooManyRedirects:
                 self.errors += 1
                 self.log(f"[ERROR] {url}: endless redirects.")
                 if depth == 0:
-                    self.log("[LOGIN?] Endless redirects on the start page usually mean the site "
-                             "wants a login web page or a cookie. Log in with your browser and "
-                             "paste its Cookie header into the Cookie field.")
+                    self.log("[LOGIN?] Endless redirects on the start page usually mean the "
+                             "site wants a login. " + LOGIN_HINT)
                     break
                 continue
             except requests.RequestException as exc:
@@ -195,20 +403,26 @@ class SubdirCrawler:
                     self.errors += 1
                     self.log(f"[HTTP {resp.status_code}] {url}")
                     if depth == 0 and resp.status_code == 403:
-                        self.log("[HINT] The server refused the start page (403). It may need a "
-                                 "login web page (use the Cookie field) or block automated tools.")
+                        self.log("[HINT] The server refused the start page (403). It may need "
+                                 "a login or block automated tools.")
                     continue
 
-                final_url = resp.url
+                final_url = urldefrag(resp.url)[0]
+                if not self._in_scope(final_url) and self._same_path_other_host(final_url):
+                    # Same folder, new host name (e.g. www.example.com -> ai.example.com).
+                    p = urlparse(final_url)
+                    new_prefix = f"{p.scheme}://{p.netloc}{urlparse(self.prefixes[0]).path}"
+                    self.prefixes.append(new_prefix)
+                    self.log(f"[INFO] Site moved to {p.netloc}; scope now also {new_prefix}")
                 if not self._in_scope(final_url):
                     self.log(f"[SKIP] redirected out of scope: {final_url}")
                     if depth == 0:
-                        self.log("[LOGIN?] The start page redirected away from the folder, usually "
-                                 "to a login page. This site likely uses a login web page, which "
-                                 "User/Password (HTTP Basic/Digest) cannot fill in. Log in with "
-                                 "your browser, copy its Cookie header into the Cookie field, "
-                                 "and start again.")
+                        self.log("[LOGIN?] The start page redirected away from the folder, "
+                                 "usually to a login page. " + LOGIN_HINT)
                     continue
+                if final_url in done:
+                    continue
+                done.add(final_url)
 
                 ctype = resp.headers.get("Content-Type", "").lower()
                 is_html = "text/html" in ctype or "application/xhtml" in ctype
@@ -216,10 +430,19 @@ class SubdirCrawler:
                 try:
                     if is_html:
                         body = resp.content
-                        if depth == 0 and re.search(rb'type\s*=\s*["\']?password', body, re.I):
-                            self.log("[LOGIN?] The start page contains a password box, so it is "
-                                     "probably a login page, not the content. Log in with your "
-                                     "browser and paste its Cookie header into the Cookie field.")
+                        target = self._forward_target(body, final_url) if depth == 0 else None
+                        if target:
+                            # Start page is only a forwarding stub (e.g. ".latest" ->
+                            # ".7.10.11"): crawl the folder it points to instead.
+                            folder = target.split("?", 1)[0].rsplit("/", 1)[0] + "/"
+                            if folder not in self.prefixes:
+                                self.prefixes.append(folder)
+                                self.log(f"[INFO] Start page forwards to {target}; "
+                                         f"scope now also {folder}")
+                            if target not in seen:
+                                seen.add(target)
+                                todo.appendleft((target, 0))
+                            continue
                         if depth < self.max_depth:
                             parser = LinkExtractor()
                             try:
@@ -239,13 +462,13 @@ class SubdirCrawler:
                             self.files_saved += 1
                             self.bytes_saved += len(body)
                             self.on_file(path, final_url, len(body))
-                            self.log(f"[PAGE] {url}")
+                            self.log(f"[PAGE] {final_url}")
                         else:
-                            self.log(f"[SCAN] {url}  (page not saved: 'Save HTML pages' is off "
-                                     f"or its type is not in the extension list)")
+                            self.log(f"[SCAN] {final_url}  (page not saved: 'Save HTML pages' "
+                                     f"is off or its type is not in the extension list)")
                     else:
                         if not self._wanted_ext(final_url):
-                            self.log(f"[SKIP] extension filter: {url}")
+                            self.log(f"[SKIP] extension filter: {final_url}")
                             continue
                         path = self._local_path(final_url, False)
                         size = self._save_stream(resp, path)
@@ -254,7 +477,7 @@ class SubdirCrawler:
                         self.files_saved += 1
                         self.bytes_saved += size
                         self.on_file(path, final_url, size)
-                        self.log(f"[FILE] {url}  ({human_size(size)})")
+                        self.log(f"[FILE] {final_url}  ({human_size(size)})")
                 except (OSError, ValueError, requests.RequestException) as exc:
                     self.errors += 1
                     self.log(f"[ERROR] {url}: {exc}")
@@ -272,6 +495,20 @@ class SubdirCrawler:
                  f"{human_size(self.bytes_saved)}, {self.errors} error(s).")
 
 
+def _encode_pw(pw):
+    """Obfuscate (not encrypt) a password for the ini file."""
+    return "b64:" + base64.b64encode(pw.encode("utf-8")).decode("ascii") if pw else ""
+
+
+def _decode_pw(value):
+    if value.startswith("b64:"):
+        try:
+            return base64.b64decode(value[4:]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return ""
+    return value  # plain text typed in by hand
+
+
 def human_size(n):
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024:
@@ -284,6 +521,7 @@ def human_size(n):
 # GUI
 # --------------------------------------------------------------------------
 def main():
+    import configparser
     import subprocess
     import sys
     import tkinter as tk
@@ -291,6 +529,8 @@ def main():
     from tkinter.scrolledtext import ScrolledText
 
     DEFAULT_BACKUP = os.path.join(os.getcwd(), "web_tree_backup")
+    # Settings file, next to this program.
+    INI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_crawler.ini")
 
     class App(tk.Tk):
         def __init__(self):
@@ -316,7 +556,8 @@ def main():
             self.user = tk.StringVar()
             self.pw = tk.StringVar()
             self.out = tk.StringVar(value=DEFAULT_BACKUP)
-            self.auth = tk.StringVar(value="basic")
+            self.auth = tk.StringVar(value="auto")
+            self.remember = tk.BooleanVar(value=True)
             self.depth = tk.IntVar(value=10)
             self.exts = tk.StringVar()
             self.save_html = tk.BooleanVar(value=True)
@@ -331,7 +572,9 @@ def main():
             ttk.Entry(frm, textvariable=self.user).grid(row=r, column=1, columnspan=2, sticky="ew")
             r += 1
             ttk.Label(frm, text="Password:").grid(row=r, column=0, sticky="w", pady=3)
-            ttk.Entry(frm, textvariable=self.pw, show="•").grid(row=r, column=1, columnspan=2, sticky="ew")
+            ttk.Entry(frm, textvariable=self.pw, show="•").grid(row=r, column=1, sticky="ew")
+            ttk.Checkbutton(frm, text="Remember", variable=self.remember).grid(
+                row=r, column=2, padx=(5, 0), sticky="w")
             r += 1
             ttk.Label(frm, text="Backup folder:").grid(row=r, column=0, sticky="w", pady=3)
             ttk.Entry(frm, textvariable=self.out).grid(row=r, column=1, sticky="ew")
@@ -341,7 +584,7 @@ def main():
             opts = ttk.LabelFrame(frm, text="Options", padding=6)
             opts.grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
             ttk.Label(opts, text="Auth:").grid(row=0, column=0, sticky="w")
-            ttk.Combobox(opts, textvariable=self.auth, values=("basic", "digest"),
+            ttk.Combobox(opts, textvariable=self.auth, values=("auto", "basic", "digest"),
                          width=8, state="readonly").grid(row=0, column=1, padx=(2, 12))
             ttk.Label(opts, text="Max depth:").grid(row=0, column=2, sticky="w")
             ttk.Spinbox(opts, from_=0, to=100, textvariable=self.depth,
@@ -366,6 +609,7 @@ def main():
             self.stop_btn.pack(side="left", padx=6)
             ttk.Button(btns, text="Show backup tree", command=self._load_tree).pack(side="left")
             ttk.Button(btns, text="Open folder", command=self._open_folder).pack(side="left", padx=6)
+            ttk.Button(btns, text="Save settings", command=self._save_ini).pack(side="left")
             self.status = ttk.Label(btns, text="Idle")
             self.status.pack(side="right")
             r += 1
@@ -406,8 +650,70 @@ def main():
             self.log.pack(fill="both", expand=True)
             pane.add(log_box, weight=1)
 
+            self._load_ini()
             self._reset_tree()
             self._load_tree()
+
+        # ------------------------------------------------------ ini file
+        def _load_ini(self):
+            """Fill the form from web_crawler.ini (if it exists)."""
+            cfg = configparser.ConfigParser(interpolation=None)
+            if not cfg.read(INI_PATH, encoding="utf-8") or "login" not in cfg:
+                return
+            login = cfg["login"]
+            self.url.set(login.get("url", ""))
+            self.user.set(login.get("user", ""))
+            self.pw.set(_decode_pw(login.get("password", "")))
+            self.remember.set(login.getboolean("remember_password", True))
+            opt = cfg["options"] if "options" in cfg else {}
+            if opt:
+                self.out.set(opt.get("backup_folder", DEFAULT_BACKUP) or DEFAULT_BACKUP)
+                self.auth.set(opt.get("auth", "auto"))
+                self.depth.set(opt.getint("max_depth", 10))
+                self.exts.set(opt.get("extensions", ""))
+                self.save_html.set(opt.getboolean("save_html", True))
+                self.verify.set(opt.getboolean("verify_ssl", True))
+            self.after(200, lambda: self.log.insert("end", f"Settings loaded from {INI_PATH}\n"))
+
+        def _save_ini(self, quiet=False):
+            """Write the form (URL, user, password, options) to web_crawler.ini."""
+            cfg = configparser.ConfigParser(interpolation=None)
+            remember = self.remember.get()
+            try:
+                depth = int(self.depth.get())
+            except (tk.TclError, ValueError):
+                depth = 10
+            cfg["login"] = {
+                "url": self.url.get().strip(),
+                "user": self.user.get().strip(),
+                "password": _encode_pw(self.pw.get()) if remember else "",
+                "remember_password": str(remember).lower(),
+            }
+            cfg["options"] = {
+                "backup_folder": self.out.get().strip(),
+                "auth": self.auth.get(),
+                "max_depth": str(depth),
+                "extensions": self.exts.get().strip(),
+                "save_html": str(self.save_html.get()).lower(),
+                "verify_ssl": str(self.verify.get()).lower(),
+            }
+            try:
+                # Create the file readable by the owner only (where supported).
+                fd = os.open(INI_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("; Web Subdirectory Crawler settings.\n"
+                             "; The password is only base64-encoded, NOT encrypted:\n"
+                             "; keep this file private.\n")
+                    cfg.write(fh)
+                if os.name == "posix":
+                    os.chmod(INI_PATH, 0o600)
+            except OSError as exc:
+                if not quiet:
+                    messagebox.showerror("Cannot save settings", str(exc))
+                return
+            if not quiet:
+                self.log.insert("end", f"Settings saved to {INI_PATH}\n")
+                self.log.see("end")
 
         # ---------------------------------------------------- backup tree
         def _backup_root(self):
@@ -536,6 +842,7 @@ def main():
             except (ValueError, tk.TclError) as exc:
                 messagebox.showerror("Invalid input", str(exc))
                 return
+            self._save_ini(quiet=True)
             self._load_tree()  # show what is already in the backup
             self.start_btn["state"] = "disabled"
             self.stop_btn["state"] = "normal"
@@ -578,6 +885,7 @@ def main():
             self.after(100, self._poll)
 
         def _on_close(self):
+            self._save_ini(quiet=True)
             if self.crawler:
                 self.crawler.stop()
             self.destroy()

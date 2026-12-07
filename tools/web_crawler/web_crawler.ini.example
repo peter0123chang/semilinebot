@@ -1,0 +1,19 @@
+; Web Subdirectory Crawler settings (example).
+; Copy to web_crawler.ini, or just use the program: it writes this file
+; when you click Start crawl, Save settings, or close the window.
+; password may be plain text or "b64:<base64>" (the program writes b64).
+; base64 is NOT encryption - keep web_crawler.ini private.
+
+[login]
+url = https://www.advantest.com/V93000/help/topic/com.verigy.itee.help.smartest.ui.latest/9561.htm
+user = your.name@example.com
+password =
+remember_password = true
+
+[options]
+backup_folder = web_tree_backup
+auth = auto
+max_depth = 10
+extensions =
+save_html = true
+verify_ssl = true

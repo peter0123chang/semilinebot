@@ -5,7 +5,11 @@ Downloads every file under a website subdirectory, such as `https://example.com/
 - Follows links in HTML pages and directory listings (Apache, nginx, IIS).
 - Stays inside the starting subdirectory and skips links that point anywhere else.
 - Saves files in the same folder layout they have on the server.
-- Supports HTTP Basic or Digest login.
+- Logs in automatically (**Auth: auto**, the default):
+  - It answers the browser's pop-up login (HTTP Basic or Digest).
+  - It signs in on Auth0 login pages, such as `login.advantest.com`, and on plain HTML login forms.
+- Follows a site that moves to another host name, such as `www.advantest.com` to `ai.advantest.com`.
+- Follows a start page that only forwards to another folder, such as `...ui.latest/` to `...ui.7.10.11/`.
 - Options: maximum link depth, a list of file extensions to keep, saving HTML pages (on by default), and checking the SSL certificate.
 - The window stays usable while it runs. It shows a log, file counts and a Stop button.
 - Files are saved to a `web_tree_backup` folder by default. You can choose another folder with Browse.
@@ -14,9 +18,17 @@ Downloads every file under a website subdirectory, such as `https://example.com/
   - Click an item to see its full path. Double-click to open its folder.
   - **Open folder** opens the backup folder in your file manager.
 
-## Sites with a login web page
+## Saved settings: web_crawler.ini
 
-User and Password only work for HTTP Basic or Digest login, the browser's own pop-up box. Many sites use a sign-in web page instead. For those:
+The URL, user, password and options are saved to `web_crawler.ini`, next to the program. This happens when you click **Start crawl** or **Save settings**, or close the window. They load again the next time you start it.
+
+- Turn off **Remember** to keep the password out of the file.
+- The password is only base64-encoded, **not encrypted**. Keep the file private. On Linux and macOS it is made readable by you only.
+- `web_crawler.ini.example` shows the format. `web_crawler.ini` is in `.gitignore`, so it is never committed.
+
+## Sites that need a browser login
+
+Automatic sign-in can't get past company single sign-on with phone confirmation, such as Microsoft accounts for `@advantest.com` emails. It also fails on pages with a CAPTCHA. For those:
 
 1. Log in to the site in your browser.
 2. Open the developer tools (F12), go to **Network**, and reload the page.
