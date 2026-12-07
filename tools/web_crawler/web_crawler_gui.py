@@ -18,6 +18,7 @@ Run:           python web_crawler_gui.py
 """
 
 import base64
+import html
 import json
 import os
 import queue
@@ -92,7 +93,7 @@ class SubdirCrawler:
     def __init__(self, base_url, out_dir, username="", password="",
                  auth_type="auto", max_depth=10, save_html=True,
                  extensions=None, verify_ssl=True, delay=0.0,
-                 log=print, progress=None, on_file=None, cookie=""):
+                 log=print, progress=None, on_file=None, cookie="", cookies=None):
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
         # Make sure the base ends with '/' so it acts as a directory prefix.
@@ -127,6 +128,9 @@ class SubdirCrawler:
             if "=" in part:
                 name, value = part.split("=", 1)
                 self.session.cookies.set(name.strip(), value.strip())
+        for c in cookies or []:  # cookies taken from a real web browser
+            self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""),
+                                     path=c.get("path", "/"))
         if username and auth_type == "digest":
             self.session.auth = HTTPDigestAuth(username, password)
         elif username and auth_type == "basic":
@@ -356,18 +360,112 @@ class SubdirCrawler:
                       rb'["\']?\s*\d+\s*;\s*url\s*=\s*([^"\'>]+)', body, re.I)
         if not m:
             return None
-        target = urldefrag(urljoin(page_url, m.group(1).decode("utf-8", "replace").strip()))[0]
+        link = html.unescape(m.group(1).decode("utf-8", "replace").strip())
+        target = urldefrag(urljoin(page_url, link))[0]
         return target if target != page_url else None
 
+    @staticmethod
+    def _parent(folder_url):
+        return folder_url.rstrip("/").rsplit("/", 1)[0] + "/"
+
+    # -- start page --------------------------------------------------------
+    def open_start(self):
+        """
+        Log in and fetch the start page, following host moves and forwarding
+        stubs. Returns a StartCheck. The session stays logged in, so run()
+        can be called afterwards on the same crawler.
+        """
+        url = self.start_url
+        outside_forward = None
+        for _hop in range(6):
+            try:
+                resp = self.session.get(url, timeout=30)
+                if resp.status_code == 401:
+                    resp = self._http_auth_retry(resp, url)
+                resp = self._login_if_needed(resp)
+            except requests.TooManyRedirects:
+                return StartCheck(False, url, message="Endless redirects. The site probably "
+                                  "wants a login. " + LOGIN_HINT)
+            except requests.RequestException as exc:
+                return StartCheck(False, url, message=f"Cannot open the page: {exc}")
+            with resp:
+                body = resp.content
+            final_url = urldefrag(resp.url)[0]
+            if resp.status_code == 401:
+                return StartCheck(False, final_url, resp.status_code,
+                                  message="401 Unauthorized: wrong user/password or auth type.")
+            if resp.status_code >= 400:
+                return StartCheck(False, final_url, resp.status_code,
+                                  message=f"The server answered HTTP {resp.status_code}.")
+            if not self._in_scope(final_url) and self._same_path_other_host(final_url):
+                p = urlparse(final_url)
+                new_prefix = f"{p.scheme}://{p.netloc}{urlparse(self.prefixes[0]).path}"
+                self.prefixes.append(new_prefix)
+                self.log(f"[INFO] Site moved to {p.netloc}; scope now also {new_prefix}")
+            if not self._in_scope(final_url):
+                return StartCheck(False, final_url, resp.status_code, body=body,
+                                  title=page_title(body),
+                                  message="The start page ended outside the folder, usually on "
+                                          "a login page. Login did not succeed. " + LOGIN_HINT)
+            ctype = resp.headers.get("Content-Type", "").lower()
+            is_html = "html" in ctype
+            target = self._forward_target(body, final_url) if is_html else None
+            if target:
+                folder = target.split("?", 1)[0].rsplit("/", 1)[0] + "/"
+                if self._parent(folder) == self._parent(self.prefix):
+                    # Sibling folder (e.g. ".latest" -> ".7.10.11"): crawl that one.
+                    if folder not in self.prefixes:
+                        self.prefixes.append(folder)
+                    self.log(f"[INFO] Start page forwards to {target}; scope now also {folder}")
+                    url = target
+                    continue
+                self.log(f"[INFO] Start page forwards to {target}, outside this folder; "
+                         "not followed.")
+                outside_forward = target
+            links = []
+            if is_html:
+                parser = LinkExtractor()
+                parser.feed(body.decode(resp.encoding or "utf-8", "replace"))
+                links = sorted({u for u in (self._normalize(l, final_url) for l in parser.links)
+                                if u and self._in_scope(u)})
+            title = page_title(body) if is_html else ""
+            check = StartCheck(True, final_url, resp.status_code, title=title, body=body,
+                               links=links, is_html=is_html)
+            if outside_forward:
+                check.ok = False
+                check.message = (f"This address is only a forwarding page to {outside_forward} "
+                                 "(outside the folder), so it has nothing to back up. Use the "
+                                 "documentation start page instead, e.g. .../9561.htm.")
+            elif is_html and re.search(r"(page|topic) not found", title, re.I):
+                check.ok = False
+                check.message = (f"The server says '{title}'. This address is not a real page "
+                                 "(it has nothing to back up). Use the documentation start "
+                                 "page instead.")
+            elif is_html and not links:
+                check.message = "Logged in, but this page has no links into the folder."
+            else:
+                check.message = "Logged in and the page was found."
+            return check
+        return StartCheck(False, url, message="Too many forwarding pages.")
+
     # -- main loop ---------------------------------------------------------
-    def run(self):
+    def run(self, start=None):
+        """Crawl. `start` is a StartCheck from open_start(), if already done."""
         os.makedirs(self.out_dir, exist_ok=True)
         self.log(f"Start URL : {self.start_url}")
-        self.log(f"Scope     : {self.prefix}")
         self.log(f"Saving to : {os.path.abspath(self.out_dir)}")
+        if start is None:
+            start = self.open_start()
+        if not start.ok:
+            self.log(f"[STOP] {start.message}")
+            self.log("Finished: 0 file(s), 0 B, 1 error(s).")
+            self.errors += 1
+            return
+        self.log(f"[START] {start.url}  -  {start.title or '(no title)'}")
+        self.log(f"Scope     : {', '.join(self.prefixes[1:] or self.prefixes)}")
 
-        todo = deque([(self.start_url, 0)])
-        seen = {self.start_url}
+        todo = deque([(start.url, 0)])
+        seen = {start.url}
         done = set()  # final URLs already processed (after redirects)
 
         while todo and not self.stop_event.is_set():
@@ -377,48 +475,19 @@ class SubdirCrawler:
                 resp = self.session.get(url, stream=True, timeout=30)
                 if resp.status_code == 401:
                     resp = self._http_auth_retry(resp, url)
-                if depth == 0:
-                    resp = self._login_if_needed(resp)
-            except requests.TooManyRedirects:
-                self.errors += 1
-                self.log(f"[ERROR] {url}: endless redirects.")
-                if depth == 0:
-                    self.log("[LOGIN?] Endless redirects on the start page usually mean the "
-                             "site wants a login. " + LOGIN_HINT)
-                    break
-                continue
             except requests.RequestException as exc:
                 self.errors += 1
                 self.log(f"[ERROR] {url}: {exc}")
                 continue
 
             with resp:
-                if resp.status_code == 401:
-                    self.log("[AUTH] 401 Unauthorized - check user name / password / auth type.")
-                    self.errors += 1
-                    if depth == 0:
-                        break
-                    continue
                 if resp.status_code >= 400:
                     self.errors += 1
                     self.log(f"[HTTP {resp.status_code}] {url}")
-                    if depth == 0 and resp.status_code == 403:
-                        self.log("[HINT] The server refused the start page (403). It may need "
-                                 "a login or block automated tools.")
                     continue
-
                 final_url = urldefrag(resp.url)[0]
-                if not self._in_scope(final_url) and self._same_path_other_host(final_url):
-                    # Same folder, new host name (e.g. www.example.com -> ai.example.com).
-                    p = urlparse(final_url)
-                    new_prefix = f"{p.scheme}://{p.netloc}{urlparse(self.prefixes[0]).path}"
-                    self.prefixes.append(new_prefix)
-                    self.log(f"[INFO] Site moved to {p.netloc}; scope now also {new_prefix}")
                 if not self._in_scope(final_url):
                     self.log(f"[SKIP] redirected out of scope: {final_url}")
-                    if depth == 0:
-                        self.log("[LOGIN?] The start page redirected away from the folder, "
-                                 "usually to a login page. " + LOGIN_HINT)
                     continue
                 if final_url in done:
                     continue
@@ -430,19 +499,6 @@ class SubdirCrawler:
                 try:
                     if is_html:
                         body = resp.content
-                        target = self._forward_target(body, final_url) if depth == 0 else None
-                        if target:
-                            # Start page is only a forwarding stub (e.g. ".latest" ->
-                            # ".7.10.11"): crawl the folder it points to instead.
-                            folder = target.split("?", 1)[0].rsplit("/", 1)[0] + "/"
-                            if folder not in self.prefixes:
-                                self.prefixes.append(folder)
-                                self.log(f"[INFO] Start page forwards to {target}; "
-                                         f"scope now also {folder}")
-                            if target not in seen:
-                                seen.add(target)
-                                todo.appendleft((target, 0))
-                            continue
                         if depth < self.max_depth:
                             parser = LinkExtractor()
                             try:
@@ -454,7 +510,10 @@ class SubdirCrawler:
                                 if nxt and nxt not in seen and self._in_scope(nxt):
                                     seen.add(nxt)
                                     todo.append((nxt, depth + 1))
-                        if self.save_html and self._wanted_ext(final_url):
+                        if re.search(r"(page|topic) not found", page_title(body), re.I):
+                            self.log(f"[MISSING] {final_url}  (server says the page does "
+                                     "not exist; not saved)")
+                        elif self.save_html and self._wanted_ext(final_url):
                             path = self._local_path(final_url, True)
                             os.makedirs(os.path.dirname(path), exist_ok=True)
                             with open(path, "wb") as fh:
@@ -487,12 +546,118 @@ class SubdirCrawler:
 
         self.progress(self.files_saved, self.bytes_saved, len(todo))
         if self.files_saved == 0 and not self.stop_event.is_set():
-            self.log("[HINT] Nothing was saved. Check the messages above: a login page, "
-                     "a 401/403 error, 'Save HTML pages' turned off, or an extension "
-                     "list that matches no files (add htm,html for web pages).")
+            self.log("[HINT] Nothing was saved. Check the messages above: 'Save HTML pages' "
+                     "turned off, or an extension list that matches no files "
+                     "(add htm,html for web pages).")
         status = "Stopped by user" if self.stop_event.is_set() else "Finished"
         self.log(f"{status}: {self.files_saved} file(s), "
                  f"{human_size(self.bytes_saved)}, {self.errors} error(s).")
+
+
+class StartCheck:
+    """Result of SubdirCrawler.open_start(): what the crawler sees as start page."""
+
+    def __init__(self, ok, url, status=None, title="", body=b"", links=None,
+                 is_html=True, message=""):
+        self.ok = ok
+        self.url = url
+        self.status = status
+        self.title = title
+        self.body = body
+        self.links = links or []
+        self.is_html = is_html
+        self.message = message
+
+    def text_preview(self, limit=700):
+        """Visible text of the page, for a quick look."""
+        txt = re.sub(rb"(?is)<(script|style)[^>]*>.*?</\1>", b" ", self.body)
+        txt = re.sub(rb"(?s)<[^>]+>", b" ", txt).decode("utf-8", "replace")
+        txt = re.sub(r"\s+", " ", html.unescape(txt)).strip()
+        return txt[:limit] + ("…" if len(txt) > limit else "")
+
+
+def page_title(body):
+    m = re.search(rb"(?is)<title[^>]*>(.*?)</title>", body or b"")
+    return html.unescape(m.group(1).decode("utf-8", "replace")).strip() if m else ""
+
+
+def write_preview(check, user=""):
+    """Save the fetched start page as a local HTML file for a web browser."""
+    import tempfile
+    banner = (
+        '<div style="position:sticky;top:0;z-index:99999;padding:8px 12px;'
+        'font:14px Arial,sans-serif;background:%s;color:#fff">'
+        '<b>Crawler preview</b> - this is the page the crawler received%s.<br>'
+        'Address: %s<br>Status: %s</div>') % (
+        "#2e7d32" if check.ok else "#c62828",
+        f" while logged in as {html.escape(user)}" if user else "",
+        html.escape(check.url), html.escape(check.message))
+    body = check.body.decode("utf-8", "replace") if check.body else "<p>(empty page)</p>"
+    base = f'<base href="{html.escape(check.url)}">'
+    if re.search(r"(?i)<head[^>]*>", body):
+        body = re.sub(r"(?i)(<head[^>]*>)", lambda m: m.group(1) + base, body, count=1)
+    else:
+        body = base + body
+    if re.search(r"(?i)<body[^>]*>", body):
+        body = re.sub(r"(?i)(<body[^>]*>)", lambda m: m.group(1) + banner, body, count=1)
+    else:
+        body = banner + body
+    # Stop the page's own scripts from jumping to the online help frame.
+    body = re.sub(r"(?is)<script\b.*?</script>", "", body)
+    path = os.path.join(tempfile.gettempdir(), "web_crawler_start_page_preview.html")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    return path
+
+
+def browser_login(url, done, cancel, verify_ssl=True):
+    """
+    Open a real browser (Edge, Chrome, or Playwright's Chromium) at `url` and
+    wait until `done` is set. Returns ("ok", page_url, cookies),
+    ("cancel",) or ("error", message). Needs: pip install playwright
+    """
+    from playwright.sync_api import Error as PwError, sync_playwright
+    with sync_playwright() as pw:
+        browser = None
+        for channel in ("msedge", "chrome", None):
+            try:
+                browser = pw.chromium.launch(headless=False, channel=channel) if channel \
+                    else pw.chromium.launch(headless=False)
+                break
+            except PwError:
+                continue
+        if browser is None:
+            return ("error", "No browser found. Install Edge or Chrome, or run:\n"
+                             "python -m playwright install chromium")
+        context = browser.new_context(ignore_https_errors=not verify_ssl)
+        page = context.new_page()
+        try:
+            page.goto(url, timeout=60000)
+        except PwError:
+            pass  # the user can still navigate by hand
+        while not done.wait(0.3):
+            if not browser.is_connected() or all(p.is_closed() for p in context.pages):
+                cancel.set()
+                break
+        if cancel.is_set():
+            browser.close()
+            return ("cancel",)
+        pages = [p for p in context.pages if not p.is_closed()]
+        page_url = pages[-1].url if pages else url
+        cookies = [{"name": c["name"], "value": c["value"], "domain": c["domain"],
+                    "path": c.get("path", "/")} for c in context.cookies()]
+        browser.close()
+    return ("ok", eclipse_topic_url(page_url), cookies)
+
+
+def eclipse_topic_url(url):
+    """Eclipse help frame URL (index.jsp?topic=/plugin/page.htm) -> the topic page."""
+    p = urlparse(url)
+    m = re.search(r"(?:^|&)topic=([^&]+)", p.query)
+    if p.path.endswith("/index.jsp") and m:
+        topic = unquote(m.group(1)).lstrip("/")
+        return f"{p.scheme}://{p.netloc}{p.path.rsplit('/', 1)[0]}/topic/{topic}"
+    return url
 
 
 def _encode_pw(pw):
@@ -525,6 +690,8 @@ def main():
     import subprocess
     import sys
     import tkinter as tk
+    import webbrowser
+    from pathlib import Path
     from tkinter import filedialog, messagebox, ttk
     from tkinter.scrolledtext import ScrolledText
 
@@ -563,6 +730,8 @@ def main():
             self.save_html = tk.BooleanVar(value=True)
             self.cookie = tk.StringVar()
             self.verify = tk.BooleanVar(value=True)
+            self.confirm = tk.BooleanVar(value=True)
+            self.browser_cookies = []  # login taken from a real web browser
 
             r = 0
             ttk.Label(frm, text="Web URL:").grid(row=r, column=0, sticky="w", pady=3)
@@ -598,20 +767,28 @@ def main():
             ttk.Entry(opts, textvariable=self.cookie, show="•").grid(
                 row=2, column=4, columnspan=2, sticky="ew", pady=(4, 0))
             ttk.Checkbutton(opts, text="Verify SSL certificate",
-                            variable=self.verify).grid(row=1, column=3, columnspan=3, sticky="w", pady=(4, 0))
+                            variable=self.verify).grid(row=1, column=3, columnspan=2, sticky="w", pady=(4, 0))
+            ttk.Checkbutton(opts, text="Confirm start page before crawling",
+                            variable=self.confirm).grid(row=1, column=5, sticky="w", pady=(4, 0))
             r += 1
 
             btns = ttk.Frame(frm)
             btns.grid(row=r, column=0, columnspan=3, sticky="ew")
             self.start_btn = ttk.Button(btns, text="Start crawl", command=self._start)
             self.start_btn.pack(side="left")
+            self.check_btn = ttk.Button(btns, text="Check login", command=self._check)
+            self.check_btn.pack(side="left", padx=(6, 0))
+            self.browser_btn = ttk.Button(btns, text="Log in with browser…",
+                                          command=self._browser_login)
+            self.browser_btn.pack(side="left", padx=(6, 0))
             self.stop_btn = ttk.Button(btns, text="Stop", command=self._stop, state="disabled")
             self.stop_btn.pack(side="left", padx=6)
             ttk.Button(btns, text="Show backup tree", command=self._load_tree).pack(side="left")
             ttk.Button(btns, text="Open folder", command=self._open_folder).pack(side="left", padx=6)
             ttk.Button(btns, text="Save settings", command=self._save_ini).pack(side="left")
-            self.status = ttk.Label(btns, text="Idle")
-            self.status.pack(side="right")
+            r += 1
+            self.status = ttk.Label(frm, text="Idle")
+            self.status.grid(row=r, column=0, columnspan=3, sticky="w", pady=(4, 0))
             r += 1
 
             self.bar = ttk.Progressbar(frm, mode="indeterminate")
@@ -673,6 +850,7 @@ def main():
                 self.exts.set(opt.get("extensions", ""))
                 self.save_html.set(opt.getboolean("save_html", True))
                 self.verify.set(opt.getboolean("verify_ssl", True))
+                self.confirm.set(opt.getboolean("confirm_start_page", True))
             self.after(200, lambda: self.log.insert("end", f"Settings loaded from {INI_PATH}\n"))
 
         def _save_ini(self, quiet=False):
@@ -696,6 +874,7 @@ def main():
                 "extensions": self.exts.get().strip(),
                 "save_html": str(self.save_html.get()).lower(),
                 "verify_ssl": str(self.verify.get()).lower(),
+                "confirm_start_page": str(self.confirm.get()).lower(),
             }
             try:
                 # Create the file readable by the owner only (where supported).
@@ -817,18 +996,19 @@ def main():
                 self.out.set(d)
                 self._load_tree()
 
-        def _start(self):
+        def _make_crawler(self):
             url = self.url.get().strip()
             if not url:
                 messagebox.showerror("Missing URL", "Please enter the web URL.")
-                return
-            if (not self.user.get().strip() or not self.pw.get()) and not self.cookie.get().strip():
+                return None
+            if (not self.user.get().strip() or not self.pw.get()) \
+                    and not self.cookie.get().strip() and not self.browser_cookies:
                 if not messagebox.askyesno("No login",
                                            "User or password is empty. Continue without login?"):
-                    return
+                    return None
             exts = [e.strip() for e in self.exts.get().split(",") if e.strip()]
             try:
-                self.crawler = SubdirCrawler(
+                return SubdirCrawler(
                     url, self._backup_root(),
                     username=self.user.get().strip(), password=self.pw.get(),
                     auth_type=self.auth.get(), max_depth=int(self.depth.get()),
@@ -838,24 +1018,186 @@ def main():
                     progress=lambda f, b, q: self.msgs.put(("prog", (f, b, q))),
                     on_file=lambda p, u, s: self.msgs.put(("file", (p, u, s))),
                     cookie=self.cookie.get(),
+                    cookies=self.browser_cookies,
                 )
             except (ValueError, tk.TclError) as exc:
                 messagebox.showerror("Invalid input", str(exc))
+                return None
+
+        def _busy(self, busy, text=""):
+            state = "disabled" if busy else "normal"
+            for b in (self.start_btn, self.check_btn, self.browser_btn):
+                b["state"] = state
+            self.stop_btn["state"] = "normal" if busy else "disabled"
+            if busy:
+                self.bar.start(12)
+            else:
+                self.bar.stop()
+            if text:
+                self.status["text"] = text
+
+        def _start(self):
+            """Start crawl: first confirm the start page if that option is on."""
+            if self.confirm.get():
+                self._check(crawl=True)
+                return
+            self.crawler = self._make_crawler()
+            if self.crawler:
+                self._begin_crawl(None)
+
+        def _check(self, crawl=False):
+            """Log in and fetch the start page in the background, then confirm."""
+            self.crawler = self._make_crawler()
+            if not self.crawler:
                 return
             self._save_ini(quiet=True)
+            self._busy(True, "Checking login and start page…")
+            crawler = self.crawler
+
+            def work():
+                try:
+                    check = crawler.open_start()
+                except Exception as exc:  # report anything unexpected
+                    check = StartCheck(False, crawler.start_url, message=f"Error: {exc}")
+                self.msgs.put(("check", (crawler, check, crawl)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def _begin_crawl(self, check):
+            self._save_ini(quiet=True)
             self._load_tree()  # show what is already in the backup
-            self.start_btn["state"] = "disabled"
-            self.stop_btn["state"] = "normal"
-            self.bar.start(12)
-            self.worker = threading.Thread(target=self._run, daemon=True)
+            self._busy(True, "Crawling…")
+            crawler = self.crawler
+
+            def work():
+                try:
+                    crawler.run(check)
+                except Exception as exc:  # report anything unexpected
+                    self.msgs.put(("log", f"[FATAL] {exc}"))
+                self.msgs.put(("done", None))
+            self.worker = threading.Thread(target=work, daemon=True)
             self.worker.start()
 
-        def _run(self):
+        # ------------------------------------------- start page confirmation
+        def _show_check(self, crawler, check, crawl):
+            self._busy(False, "Idle")
+            self.msgs.put(("log", f"[CHECK] {'OK' if check.ok else 'PROBLEM'}: {check.message}"))
+            win = tk.Toplevel(self)
+            win.title("Confirm login and start page")
+            win.transient(self)
+            win.geometry("720x480")
+            box = ttk.Frame(win, padding=12)
+            box.pack(fill="both", expand=True)
+            box.columnconfigure(1, weight=1)
+            ok_color = "#2e7d32" if check.ok else "#c62828"
+            tk.Label(box, text=("✔  Login OK - page found" if check.ok
+                                else "✘  Problem - not ready to crawl"),
+                     fg="white", bg=ok_color, font=("Arial", 13, "bold"),
+                     anchor="w", padx=8, pady=6).grid(row=0, column=0, columnspan=2, sticky="ew")
+            rows = [
+                ("Message:", check.message),
+                ("Page title:", check.title or "(no title)"),
+                ("Address:", check.url),
+                ("HTTP status:", str(check.status or "-")),
+                ("Folder to back up:", crawler.prefix if check.ok else "-"),
+                ("Links into folder:", str(len(check.links))),
+            ]
+            for i, (k, v) in enumerate(rows, start=1):
+                ttk.Label(box, text=k, font=("Arial", 9, "bold")).grid(
+                    row=i, column=0, sticky="nw", pady=2, padx=(0, 8))
+                ttk.Label(box, text=v, wraplength=540, justify="left").grid(
+                    row=i, column=1, sticky="w", pady=2)
+            r = len(rows) + 1
+            ttk.Label(box, text="Page text:", font=("Arial", 9, "bold")).grid(
+                row=r, column=0, sticky="nw", padx=(0, 8))
+            txt = ScrolledText(box, height=7, wrap="word", font=("Arial", 9))
+            txt.insert("1.0", check.text_preview() or "(no text)")
+            txt.configure(state="disabled")
+            txt.grid(row=r, column=1, sticky="nsew")
+            box.rowconfigure(r, weight=1)
+
+            bar = ttk.Frame(box)
+            bar.grid(row=r + 1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+
+            def open_browser():
+                path = write_preview(check, self.user.get().strip())
+                webbrowser.open(Path(path).as_uri())
+
+            def go():
+                win.destroy()
+                self.crawler = crawler
+                self._begin_crawl(check)
+
+            ttk.Button(bar, text="Open in web browser", command=open_browser).pack(side="left")
+            ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+            go_btn = ttk.Button(bar, text="Correct page – start crawl", command=go)
+            go_btn.pack(side="right", padx=6)
+            if not check.ok:
+                go_btn["state"] = "disabled"
+            win.grab_set()
+
+        # ------------------------------------------------- real web browser
+        def _browser_login(self):
+            """Open Edge/Chrome so the user can log in; then reuse its login."""
+            url = self.url.get().strip()
+            if not url.lower().startswith(("http://", "https://")):
+                messagebox.showerror("Missing URL", "Please enter the web URL first.")
+                return
             try:
-                self.crawler.run()
-            except Exception as exc:  # report anything unexpected
-                self.msgs.put(("log", f"[FATAL] {exc}"))
-            self.msgs.put(("done", None))
+                import playwright.sync_api  # noqa: F401
+            except ImportError:
+                messagebox.showinfo(
+                    "Playwright needed",
+                    "Logging in with a real web browser needs the Playwright package:\n\n"
+                    "    pip install playwright\n\n"
+                    "It uses Microsoft Edge or Google Chrome if installed. Otherwise also run:\n\n"
+                    "    python -m playwright install chromium")
+                return
+            done = threading.Event()
+            cancel = threading.Event()
+            dlg = tk.Toplevel(self)
+            dlg.title("Log in with web browser")
+            dlg.transient(self)
+            ttk.Label(dlg, padding=12, wraplength=420, justify="left", text=(
+                "A browser window is opening.\n\n"
+                "1. Log in there (this also works for company / Microsoft logins).\n"
+                "2. Open the page you want to back up and check it is the right one.\n"
+                "3. Click 'Use this page' below.")).pack()
+            row = ttk.Frame(dlg, padding=(12, 0, 12, 12))
+            row.pack(fill="x")
+            ttk.Button(row, text="Use this page", command=lambda: (done.set(), dlg.destroy())
+                       ).pack(side="right")
+            ttk.Button(row, text="Cancel", command=lambda: (cancel.set(), done.set(),
+                                                             dlg.destroy())).pack(side="right", padx=6)
+            dlg.protocol("WM_DELETE_WINDOW", lambda: (cancel.set(), done.set(), dlg.destroy()))
+            self.browser_dlg = dlg
+            self._busy(True, "Waiting for browser login…")
+            self.stop_btn["state"] = "disabled"
+
+            def work():
+                try:
+                    result = browser_login(url, done, cancel, self.verify.get())
+                except Exception as exc:
+                    result = ("error", str(exc))
+                self.msgs.put(("browser", result))
+            threading.Thread(target=work, daemon=True).start()
+
+        def _browser_result(self, result):
+            if getattr(self, "browser_dlg", None) and self.browser_dlg.winfo_exists():
+                self.browser_dlg.destroy()
+            self._busy(False, "Idle")
+            kind = result[0]
+            if kind == "error":
+                messagebox.showerror("Browser login failed", result[1])
+                return
+            if kind == "cancel":
+                self.msgs.put(("log", "[BROWSER] Cancelled."))
+                return
+            _, page_url, cookies = result
+            self.browser_cookies = cookies
+            self.url.set(page_url)
+            self.msgs.put(("log", f"[BROWSER] Using the browser login ({len(cookies)} cookies) "
+                                  f"and page {page_url}"))
+            self._check(crawl=False)  # confirm what the crawler now sees
 
         def _stop(self):
             if self.crawler:
@@ -875,10 +1217,12 @@ def main():
                     elif kind == "prog":
                         f, b, q = data
                         self.status["text"] = f"Files: {f}   Size: {human_size(b)}   Queued: {q}"
+                    elif kind == "check":
+                        self._show_check(*data)
+                    elif kind == "browser":
+                        self._browser_result(data)
                     elif kind == "done":
-                        self.bar.stop()
-                        self.start_btn["state"] = "normal"
-                        self.stop_btn["state"] = "disabled"
+                        self._busy(False, self.status["text"])
                         self._load_tree()  # final, sorted view of the backup
             except queue.Empty:
                 pass

@@ -1,1 +1,3 @@
 requests>=2.25
+# Optional, for the 'Log in with browser...' button:
+# playwright>=1.40

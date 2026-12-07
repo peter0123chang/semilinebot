@@ -18,6 +18,27 @@ Downloads every file under a website subdirectory, such as `https://example.com/
   - Click an item to see its full path. Double-click to open its folder.
   - **Open folder** opens the backup folder in your file manager.
 
+## Confirming the login and the start page
+
+- **Check login** signs in and fetches the start page without downloading anything. A window then shows:
+  - whether login worked (green ✔ or red ✘), with an explanation;
+  - the page title, its final address, the HTTP status and the folder that will be backed up;
+  - how many links lead into that folder, and the start of the page text.
+- **Open in web browser** in that window shows the exact page the crawler received in your normal browser, with a banner at the top. Images and styles may be missing, because the site serves them only to a logged-in browser.
+- Click **Correct page – start crawl** to start backing up. The crawl reuses the same login.
+- With **Confirm start page before crawling** on (the default), **Start crawl** always shows this window first.
+- **Log in with browser…** opens Microsoft Edge or Google Chrome. Log in there yourself (company or Microsoft logins work too), open the page you want, then click **Use this page**. The crawler takes over the browser's login and that page's address, then shows the confirmation window. An Eclipse help address such as `index.jsp?topic=/plugin/page.htm` is turned into the topic page automatically. This needs `pip install playwright`. If neither Edge nor Chrome is installed, also run `python -m playwright install chromium`.
+
+### Advantest V93000 help
+
+Start at the documentation page `.../com.verigy.itee.help.smartest.ui.latest/9561.htm`. The crawler follows it from `www` to `ai.advantest.com` and from `...ui.latest` to the current version folder, such as `...ui.7.10.11`.
+
+`index.htm` on this site is **not a real page**:
+- `...ui.latest/index.htm` only forwards to a site search.
+- `...ui.7.10.11/index.htm` answers "Topic not found".
+
+So it has nothing to back up, and the confirmation window says so.
+
 ## Saved settings: web_crawler.ini
 
 The URL, user, password and options are saved to `web_crawler.ini`, next to the program. This happens when you click **Start crawl** or **Save settings**, or close the window. They load again the next time you start it.

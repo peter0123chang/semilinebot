@@ -17,3 +17,4 @@ max_depth = 10
 extensions =
 save_html = true
 verify_ssl = true
+confirm_start_page = true
