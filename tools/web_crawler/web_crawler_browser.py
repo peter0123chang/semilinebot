@@ -31,7 +31,8 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from web_crawler_gui import (  # noqa: E402  (crawler core lives there)
-    StartCheck, SubdirCrawler, _decode_pw, _encode_pw, eclipse_topic_url, human_size)
+    StartCheck, SubdirCrawler, _decode_pw, _encode_pw, eclipse_topic_url, human_size,
+    is_internal_file)
 
 from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QDesktopServices  # noqa: E402
@@ -133,6 +134,8 @@ class CrawlerWindow(QMainWindow):
         self.save_html = QCheckBox("Save HTML pages", checked=True)
         self.verify = QCheckBox("Verify SSL certificate", checked=True)
         self.autofill = QCheckBox("Auto-fill login in browser", checked=True)
+        self.resume = QCheckBox("Resume: skip files already downloaded, continue interrupted "
+                                "downloads", checked=True)
         g.addWidget(QLabel("Max depth:"), 0, 0)
         g.addWidget(self.depth, 0, 1)
         g.addWidget(QLabel("Only extensions:"), 0, 2)
@@ -140,6 +143,7 @@ class CrawlerWindow(QMainWindow):
         g.addWidget(self.save_html, 1, 0, 1, 2)
         g.addWidget(self.verify, 1, 2, 1, 2)
         g.addWidget(self.autofill, 2, 0, 1, 4)
+        g.addWidget(self.resume, 3, 0, 1, 4)
         lay.addWidget(opts)
 
         row1 = QHBoxLayout()
@@ -336,7 +340,8 @@ class CrawlerWindow(QMainWindow):
             log=lambda m: self.msgs.put(("log", m)),
             progress=lambda f, b, q: self.msgs.put(("prog", (f, b, q))),
             on_file=lambda p, u, s: self.msgs.put(("file", (p, u, s))),
-            cookies=list(self.cookies.values()))
+            cookies=list(self.cookies.values()),
+            resume=self.resume.isChecked())
 
     def _busy(self, busy, text):
         for b in (self.open_btn, self.backup_btn, self.fill_btn):
@@ -472,8 +477,10 @@ class CrawlerWindow(QMainWindow):
                     self._confirm(*data)
                 elif kind == "done":
                     c = self.crawler
-                    self._busy(False, f"Done: {c.files_saved} file(s), {human_size(c.bytes_saved)}, "
-                                      f"{c.errors} error(s)" if c else "Done")
+                    self._busy(False, f"Done: {c.files_saved} new file(s) "
+                                      f"({human_size(c.bytes_saved)}), {c.files_skipped} already "
+                                      f"downloaded, {c.files_resumed} resumed, {c.errors} error(s)"
+                                      if c else "Done")
                     self._load_tree()
                     self.tabs.setCurrentIndex(0)
         except queue.Empty:
@@ -531,7 +538,7 @@ class CrawlerWindow(QMainWindow):
             rel_dir = os.path.relpath(dirpath, root)
             self._dir_node("" if rel_dir == "." else rel_dir)
             for fn in sorted(filenames):
-                if fn.endswith(".part"):
+                if is_internal_file(fn):
                     continue
                 fp = os.path.join(dirpath, fn)
                 try:
@@ -581,6 +588,7 @@ class CrawlerWindow(QMainWindow):
             self.save_html.setChecked(opt.getboolean("save_html", True))
             self.verify.setChecked(opt.getboolean("verify_ssl", True))
             self.autofill.setChecked(opt.getboolean("auto_fill_login", True))
+            self.resume.setChecked(opt.getboolean("resume", True))
         self._log(f"Settings loaded from {INI_PATH}")
 
     def _save_ini(self, quiet):
@@ -599,7 +607,8 @@ class CrawlerWindow(QMainWindow):
             "extensions": self.exts.text().strip(),
             "save_html": str(self.save_html.isChecked()).lower(),
             "verify_ssl": str(self.verify.isChecked()).lower(),
-            "auto_fill_login": str(self.autofill.isChecked()).lower()})
+            "auto_fill_login": str(self.autofill.isChecked()).lower(),
+            "resume": str(self.resume.isChecked()).lower()})
         try:
             fd = os.open(INI_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:

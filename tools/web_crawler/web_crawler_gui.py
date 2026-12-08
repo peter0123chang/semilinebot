@@ -43,6 +43,9 @@ except Exception:  # optional: pip install truststore
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 CHUNK_SIZE = 64 * 1024
+# Progress record kept in the backup folder, so a new run can skip files that
+# are already complete and continue interrupted downloads.
+STATE_FILE = ".crawl_state.json"
 LOGIN_HINT = ("Log in with your browser, copy the Cookie request header of a help page "
               "(F12 > Network) into the Cookie field, and start again.")
 
@@ -101,7 +104,8 @@ class SubdirCrawler:
     def __init__(self, base_url, out_dir, username="", password="",
                  auth_type="auto", max_depth=10, save_html=True,
                  extensions=None, verify_ssl=True, delay=0.0,
-                 log=print, progress=None, on_file=None, cookie="", cookies=None):
+                 log=print, progress=None, on_file=None, cookie="", cookies=None,
+                 resume=True):
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
         # Make sure the base ends with '/' so it acts as a directory prefix.
@@ -147,6 +151,14 @@ class SubdirCrawler:
         self.files_saved = 0
         self.bytes_saved = 0
         self.errors = 0
+        # Resume support (see STATE_FILE).
+        self.resume = resume
+        self.files_skipped = 0     # complete from an earlier run: not downloaded again
+        self.bytes_skipped = 0
+        self.files_resumed = 0     # interrupted downloads that were continued
+        self.state = {"version": 1, "done": {}}
+        self._state_changes = 0
+        self._state_saved_at = 0.0
 
     @property
     def prefix(self):
@@ -198,21 +210,128 @@ class SubdirCrawler:
             raise ValueError(f"Unsafe path for {url}")
         return path
 
-    def _save_stream(self, resp, path):
+    # -- resume support ----------------------------------------------------
+    def _state_path(self):
+        return os.path.join(self.out_dir, STATE_FILE)
+
+    def _load_state(self):
+        """Read the progress record of earlier runs (unless resume is off)."""
+        if not self.resume:
+            return
+        try:
+            with open(self._state_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("done"), dict):
+                self.state = data
+        except (OSError, ValueError):
+            pass  # no record yet (first run) or unreadable: start a new one
+
+    def _save_state(self, force=False):
+        """Write the progress record (every 20 changes / 5 seconds, or now)."""
+        self._state_changes += 1
+        if not force and self._state_changes < 20 and time.time() - self._state_saved_at < 5:
+            return
+        tmp = self._state_path() + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.state, fh, indent=0)
+            os.replace(tmp, self._state_path())
+        except OSError as exc:
+            self.log(f"[WARN] Cannot write progress record: {exc}")
+        self._state_changes = 0
+        self._state_saved_at = time.time()
+
+    def _mark_done(self, url, final_url, path, size, is_html):
+        entry = {"final": final_url, "path": os.path.relpath(path, self.out_dir),
+                 "size": size, "html": is_html, "time": int(time.time())}
+        self.state["done"][url] = entry
+        self.state["done"][final_url] = entry
+        self._save_state()
+
+    def _completed(self, url):
+        """(entry, local path) if `url` was fully downloaded before and the file
+        is still there with the same size; otherwise None."""
+        entry = self.state["done"].get(url)
+        if not entry:
+            return None
+        path = os.path.abspath(os.path.join(self.out_dir, entry.get("path", "")))
+        if not path.startswith(os.path.abspath(self.out_dir) + os.sep):
+            return None
+        try:
+            if os.path.getsize(path) == entry.get("size"):
+                return entry, path
+        except OSError:
+            pass
+        return None
+
+    def _partial(self, url):
+        """(part file, bytes already there, meta) of an interrupted download."""
+        if not self._in_scope(url):
+            return None
+        try:
+            part = self._local_path(url, False) + ".part"
+            with open(part + ".json", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            have = os.path.getsize(part)
+        except (OSError, ValueError):
+            return None
+        if meta.get("url") != url or have <= 0:
+            return None
+        return part, have, meta
+
+    def _save_stream(self, resp, path, url):
+        """
+        Download into `path`.part, then rename it to `path`.
+        A 206 answer continues an earlier .part file. If the download is
+        stopped or cut off, the .part file and its .part.json note are kept
+        so the next run can continue from there.
+        Returns (size, resumed); size is None when stopped by the user.
+        """
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".part"
-        size = 0
-        with open(tmp, "wb") as fh:
+        meta_path = tmp + ".json"
+        size, mode, resumed, total = 0, "wb", False, None
+        if resp.status_code == 206 and os.path.isfile(tmp):
+            m = re.match(r"bytes (\d+)-\d+/(\d+|\*)", resp.headers.get("Content-Range", ""))
+            have = os.path.getsize(tmp)
+            if not m or int(m.group(1)) != have:
+                os.remove(tmp)
+                raise ValueError("server sent the wrong part; the file starts over next time")
+            size, mode, resumed = have, "ab", True
+            total = int(m.group(2)) if m.group(2) != "*" else None
+        elif resp.headers.get("Content-Length", "").isdigit():
+            total = int(resp.headers["Content-Length"])
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"url": url, "etag": resp.headers.get("ETag"),
+                       "last_modified": resp.headers.get("Last-Modified"),
+                       "total": total}, fh)
+        with open(tmp, mode) as fh:
             for chunk in resp.iter_content(CHUNK_SIZE):
-                if self.stop_event.is_set():
-                    break
                 fh.write(chunk)
                 size += len(chunk)
-        if self.stop_event.is_set():
-            os.remove(tmp)
-            return 0
+                if self.stop_event.is_set():
+                    return None, resumed           # keep .part for next time
+        if total is not None and size < total:
+            raise OSError(f"connection closed at {human_size(size)} of {human_size(total)}; "
+                          "it will continue from there")
         os.replace(tmp, path)
-        return size
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
+        return size, resumed
+
+    def _queue_links(self, body, encoding, page_url, depth, todo, seen):
+        parser = LinkExtractor()
+        try:
+            parser.feed(body.decode(encoding or "utf-8", "replace"))
+        except Exception as exc:  # malformed HTML
+            self.log(f"[WARN] parse error on {page_url}: {exc}")
+        for link in parser.links:
+            nxt = self._normalize(link, page_url)
+            if nxt and nxt not in seen and self._in_scope(nxt):
+                seen.add(nxt)
+                todo.append((nxt, depth + 1))
 
     # -- login -------------------------------------------------------------
     def _http_auth_retry(self, resp, url):
@@ -471,95 +590,164 @@ class SubdirCrawler:
             return
         self.log(f"[START] {start.url}  -  {start.title or '(no title)'}")
         self.log(f"Scope     : {', '.join(self.prefixes[1:] or self.prefixes)}")
+        self._load_state()
+        if self.resume and self.state["done"]:
+            self.log(f"[RESUME] Progress record found: files completed in an earlier run "
+                     f"are skipped, interrupted downloads continue.")
+        elif not self.resume:
+            self.log("[RESUME] Off: every file is downloaded again.")
 
         todo = deque([(start.url, 0)])
         seen = {start.url}
-        done = set()  # final URLs already processed (after redirects)
+        done = set()     # final URLs already processed (after redirects)
+        retries = {}     # url -> times re-queued after a broken download
 
-        while todo and not self.stop_event.is_set():
-            url, depth = todo.popleft()
-            self.progress(self.files_saved, self.bytes_saved, len(todo))
-            try:
-                resp = self.session.get(url, stream=True, timeout=30)
-                if resp.status_code == 401:
-                    resp = self._http_auth_retry(resp, url)
-            except requests.RequestException as exc:
-                self.errors += 1
-                self.log(f"[ERROR] {url}: {exc}")
-                continue
+        try:
+            while todo and not self.stop_event.is_set():
+                url, depth = todo.popleft()
+                self.progress(self.files_saved, self.bytes_saved, len(todo))
 
-            with resp:
-                if resp.status_code >= 400:
-                    self.errors += 1
-                    self.log(f"[HTTP {resp.status_code}] {url}")
+                # 1) Completed in an earlier run: do not download again.
+                hit = self._completed(url) if self.resume else None
+                if hit:
+                    entry, path = hit
+                    if entry["final"] in done:
+                        continue
+                    done.add(entry["final"])
+                    self.files_skipped += 1
+                    self.bytes_skipped += entry["size"]
+                    self.log(f"[HAVE] {entry['final']}")
+                    if entry.get("html") and depth < self.max_depth:
+                        # Follow its links from the saved copy, without the network.
+                        with open(path, "rb") as fh:
+                            self._queue_links(fh.read(), "utf-8", entry["final"], depth,
+                                              todo, seen)
                     continue
-                final_url = urldefrag(resp.url)[0]
-                if not self._in_scope(final_url):
-                    self.log(f"[SKIP] redirected out of scope: {final_url}")
-                    continue
-                if final_url in done:
-                    continue
-                done.add(final_url)
 
-                ctype = resp.headers.get("Content-Type", "").lower()
-                is_html = "text/html" in ctype or "application/xhtml" in ctype
-
+                # 2) Interrupted download: ask the server only for the rest.
+                headers = {}
+                part = self._partial(url) if self.resume else None
+                if part:
+                    _, have, meta = part
+                    headers["Range"] = f"bytes={have}-"
+                    validator = meta.get("etag") or meta.get("last_modified")
+                    if validator:
+                        headers["If-Range"] = validator  # file changed -> whole file
                 try:
-                    if is_html:
-                        body = resp.content
-                        if depth < self.max_depth:
-                            parser = LinkExtractor()
+                    resp = self.session.get(url, stream=True, timeout=30, headers=headers)
+                    if resp.status_code == 401:
+                        resp = self._http_auth_retry(resp, url)
+                    if resp.status_code == 416 and part:
+                        # The saved part is not valid any more: start this file over.
+                        resp.close()
+                        for f in (part[0], part[0] + ".json"):
                             try:
-                                parser.feed(body.decode(resp.encoding or "utf-8", "replace"))
-                            except Exception as exc:  # malformed HTML
-                                self.log(f"[WARN] parse error on {url}: {exc}")
-                            for link in parser.links:
-                                nxt = self._normalize(link, final_url)
-                                if nxt and nxt not in seen and self._in_scope(nxt):
-                                    seen.add(nxt)
-                                    todo.append((nxt, depth + 1))
-                        if re.search(r"(page|topic) not found", page_title(body), re.I):
-                            self.log(f"[MISSING] {final_url}  (server says the page does "
-                                     "not exist; not saved)")
-                        elif self.save_html and self._wanted_ext(final_url):
-                            path = self._local_path(final_url, True)
-                            os.makedirs(os.path.dirname(path), exist_ok=True)
-                            with open(path, "wb") as fh:
-                                fh.write(body)
-                            self.files_saved += 1
-                            self.bytes_saved += len(body)
-                            self.on_file(path, final_url, len(body))
-                            self.log(f"[PAGE] {final_url}")
-                        else:
-                            self.log(f"[SCAN] {final_url}  (page not saved: 'Save HTML pages' "
-                                     f"is off or its type is not in the extension list)")
-                    else:
-                        if not self._wanted_ext(final_url):
-                            self.log(f"[SKIP] extension filter: {final_url}")
-                            continue
-                        path = self._local_path(final_url, False)
-                        size = self._save_stream(resp, path)
-                        if self.stop_event.is_set():
-                            break
-                        self.files_saved += 1
-                        self.bytes_saved += size
-                        self.on_file(path, final_url, size)
-                        self.log(f"[FILE] {final_url}  ({human_size(size)})")
-                except (OSError, ValueError, requests.RequestException) as exc:
+                                os.remove(f)
+                            except OSError:
+                                pass
+                        resp = self.session.get(url, stream=True, timeout=30)
+                except requests.RequestException as exc:
                     self.errors += 1
                     self.log(f"[ERROR] {url}: {exc}")
+                    continue
 
-            if self.delay:
-                time.sleep(self.delay)
+                with resp:
+                    if resp.status_code >= 400:
+                        self.errors += 1
+                        self.log(f"[HTTP {resp.status_code}] {url}")
+                        continue
+                    final_url = urldefrag(resp.url)[0]
+                    if not self._in_scope(final_url):
+                        self.log(f"[SKIP] redirected out of scope: {final_url}")
+                        continue
+                    if final_url in done:
+                        continue
+                    done.add(final_url)
+
+                    ctype = resp.headers.get("Content-Type", "").lower()
+                    is_html = "text/html" in ctype or "application/xhtml" in ctype
+
+                    try:
+                        if is_html:
+                            body = resp.content
+                            if depth < self.max_depth:
+                                self._queue_links(body, resp.encoding, final_url, depth,
+                                                  todo, seen)
+                            if re.search(r"(page|topic) not found", page_title(body), re.I):
+                                self.log(f"[MISSING] {final_url}  (server says the page does "
+                                         "not exist; not saved)")
+                            elif self.save_html and self._wanted_ext(final_url):
+                                path = self._local_path(final_url, True)
+                                os.makedirs(os.path.dirname(path), exist_ok=True)
+                                with open(path, "wb") as fh:
+                                    fh.write(body)
+                                self.files_saved += 1
+                                self.bytes_saved += len(body)
+                                self._mark_done(url, final_url, path, len(body), True)
+                                self.on_file(path, final_url, len(body))
+                                self.log(f"[PAGE] {final_url}")
+                            else:
+                                self.log(f"[SCAN] {final_url}  (page not saved: 'Save HTML "
+                                         f"pages' is off or its type is not in the extension "
+                                         f"list)")
+                        else:
+                            if not self._wanted_ext(final_url):
+                                self.log(f"[SKIP] extension filter: {final_url}")
+                                continue
+                            path = self._local_path(final_url, False)
+                            # 3) Already on disk (e.g. from a run without a progress
+                            #    record) with the same size as on the server: keep it.
+                            length = resp.headers.get("Content-Length", "")
+                            if (self.resume and resp.status_code == 200 and length.isdigit()
+                                    and os.path.isfile(path)
+                                    and os.path.getsize(path) == int(length)):
+                                self.files_skipped += 1
+                                self.bytes_skipped += int(length)
+                                self._mark_done(url, final_url, path, int(length), False)
+                                self.log(f"[HAVE] {final_url}  (same size on disk)")
+                                continue
+                            if part and resp.status_code == 200:
+                                self.log(f"[RESTART] {final_url}  (the server cannot continue a "
+                                         "partial download of this file; it starts over)")
+                            size, resumed = self._save_stream(resp, path, url)
+                            if size is None:
+                                self.log(f"[PAUSED] {final_url}  (partly downloaded; it "
+                                         "continues on the next run)")
+                                break
+                            self.files_saved += 1
+                            self.bytes_saved += size
+                            self.files_resumed += resumed
+                            self._mark_done(url, final_url, path, size, False)
+                            self.on_file(path, final_url, size)
+                            self.log(f"[{'RESUMED' if resumed else 'FILE'}] {final_url}  "
+                                     f"({human_size(size)})")
+                    except (OSError, ValueError, requests.RequestException) as exc:
+                        self.errors += 1
+                        self.log(f"[ERROR] {url}: {exc}")
+                        # A broken file download continues from its .part file:
+                        # try it again later in this run (at most twice).
+                        if not is_html and retries.get(url, 0) < 2 and self._partial(url):
+                            retries[url] = retries.get(url, 0) + 1
+                            done.discard(final_url)
+                            todo.append((url, depth))
+                            self.log(f"[RETRY] {url} will continue later in this run.")
+
+                if self.delay:
+                    time.sleep(self.delay)
+        finally:
+            self._save_state(force=True)
 
         self.progress(self.files_saved, self.bytes_saved, len(todo))
-        if self.files_saved == 0 and not self.stop_event.is_set():
+        if self.files_saved == 0 and self.files_skipped == 0 and not self.stop_event.is_set():
             self.log("[HINT] Nothing was saved. Check the messages above: 'Save HTML pages' "
                      "turned off, or an extension list that matches no files "
                      "(add htm,html for web pages).")
         status = "Stopped by user" if self.stop_event.is_set() else "Finished"
-        self.log(f"{status}: {self.files_saved} file(s), "
-                 f"{human_size(self.bytes_saved)}, {self.errors} error(s).")
+        self.log(f"{status}: {self.files_saved} new file(s) ({human_size(self.bytes_saved)}), "
+                 f"{self.files_skipped} already downloaded (skipped), "
+                 f"{self.files_resumed} resumed, {self.errors} error(s).")
+        if self.stop_event.is_set() or todo:
+            self.log("[RESUME] Start the crawl again to continue where it stopped.")
 
 
 class StartCheck:
@@ -582,6 +770,11 @@ class StartCheck:
         txt = re.sub(rb"(?s)<[^>]+>", b" ", txt).decode("utf-8", "replace")
         txt = re.sub(r"\s+", " ", html.unescape(txt)).strip()
         return txt[:limit] + ("…" if len(txt) > limit else "")
+
+
+def is_internal_file(name):
+    """Progress record and unfinished downloads: not shown in the backup tree."""
+    return name.startswith(STATE_FILE) or name.endswith((".part", ".part.json"))
 
 
 def page_title(body):
@@ -741,6 +934,7 @@ def main():
             self.cookie = tk.StringVar()
             self.verify = tk.BooleanVar(value=True)
             self.confirm = tk.BooleanVar(value=True)
+            self.resume = tk.BooleanVar(value=True)
             self.browser_cookies = []  # login taken from a real web browser
 
             r = 0
@@ -780,6 +974,10 @@ def main():
                             variable=self.verify).grid(row=1, column=3, columnspan=2, sticky="w", pady=(4, 0))
             ttk.Checkbutton(opts, text="Confirm start page before crawling",
                             variable=self.confirm).grid(row=1, column=5, sticky="w", pady=(4, 0))
+            ttk.Checkbutton(opts, text="Resume: skip files already downloaded, continue "
+                                       "interrupted downloads",
+                            variable=self.resume).grid(row=3, column=0, columnspan=6,
+                                                       sticky="w", pady=(4, 0))
             r += 1
 
             btns = ttk.Frame(frm)
@@ -861,6 +1059,7 @@ def main():
                 self.save_html.set(opt.getboolean("save_html", True))
                 self.verify.set(opt.getboolean("verify_ssl", True))
                 self.confirm.set(opt.getboolean("confirm_start_page", True))
+                self.resume.set(opt.getboolean("resume", True))
             self.after(200, lambda: self.log.insert("end", f"Settings loaded from {INI_PATH}\n"))
 
         def _save_ini(self, quiet=False):
@@ -885,6 +1084,7 @@ def main():
                 "save_html": str(self.save_html.get()).lower(),
                 "verify_ssl": str(self.verify.get()).lower(),
                 "confirm_start_page": str(self.confirm.get()).lower(),
+                "resume": str(self.resume.get()).lower(),
             }
             try:
                 # Create the file readable by the owner only (where supported).
@@ -957,7 +1157,7 @@ def main():
                 rel_dir = os.path.relpath(dirpath, root)
                 self._dir_node("" if rel_dir == "." else rel_dir)
                 for fn in sorted(filenames):
-                    if fn.endswith(".part"):
+                    if is_internal_file(fn):
                         continue
                     fp = os.path.join(dirpath, fn)
                     try:
@@ -1029,6 +1229,7 @@ def main():
                     on_file=lambda p, u, s: self.msgs.put(("file", (p, u, s))),
                     cookie=self.cookie.get(),
                     cookies=self.browser_cookies,
+                    resume=self.resume.get(),
                 )
             except (ValueError, tk.TclError) as exc:
                 messagebox.showerror("Invalid input", str(exc))

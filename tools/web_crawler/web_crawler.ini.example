@@ -19,3 +19,4 @@ save_html = true
 verify_ssl = true
 confirm_start_page = true
 auto_fill_login = true
+resume = true

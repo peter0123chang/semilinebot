@@ -68,6 +68,18 @@ Start at the documentation page `.../com.verigy.itee.help.smartest.ui.latest/956
 
 So it has nothing to back up, and the confirmation window says so.
 
+## Resume after a stop or crash
+
+With **Resume** on (the default), you can stop the crawl, close the program or lose the connection, then start the crawl again later:
+
+- **Completed files are not downloaded again.** The backup folder holds a hidden progress record, `.crawl_state.json`, listing every completed file and its size. On the next run these files are skipped (`[HAVE]` in the log). Saved pages are read from disk to follow their links, so the crawl still reaches files it had not downloaded yet.
+- **Interrupted downloads continue.** A file that was cut off stays as `name.part`, with a small `name.part.json` note. The next run asks the server for only the missing bytes (`[RESUMED]`). If the connection breaks during a run, the file is retried later in the same run, up to twice. If the file changed on the server in the meantime (different ETag or date), the whole new file is downloaded instead.
+- **Files from before the progress record existed** (or if it was deleted) are skipped when the server reports the same size as the local copy (`[HAVE] ... (same size on disk)`).
+- Some servers can't send only part of a file. The Advantest help server is one: it builds its PDFs and zip files on the fly. A half-finished file then starts over (`[RESTART]` in the log), but completed files are still skipped.
+- Turn **Resume** off to download everything again.
+
+The progress record and `.part` files are hidden in the web_tree_backup tree.
+
 ## Saved settings: web_crawler.ini
 
 The URL, user, password and options are saved to `web_crawler.ini`, next to the program. This happens when you click **Start crawl** or **Save settings**, or close the window. They load again the next time you start it.
