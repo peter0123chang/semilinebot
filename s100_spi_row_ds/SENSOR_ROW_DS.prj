@@ -1,0 +1,50 @@
+//All keywords have to be capital.
+@@START_UP_TABLE
+  TEST_DIE            = 1;
+  PROGRAM_NAME        = SENSOR_ROW_DS.prg;
+  PATTERN_NAME        = SENSOR_ROW_DS.SD;
+  TIMING_NAME         = SENSOR_ROW_DS.tim;
+  PATTERN_HEAD        = SENSOR_ROW_DS.hed;
+
+  SYSTEM_CLK          = 200MHz;
+  TESTER_TYPE         = 7D;
+
+  GROSS_DIE           = 9999;
+  DVC_NAME            = SENSOR;
+  SUB_DVC_NAME        = NA;
+  BIN_MAP_TABLE       = NEW_HARDWARE_BIN_STYLE;
+
+@@END_START_UP_TABLE
+
+
+@@PIN_DEFINE_TABLE
+//PIN_NAME   PIN_TYPE   DVC_PIN_NO       SITE1
+  MISO   ,     io    ,       1    ,          1;
+  MOSI   ,     io    ,       2    ,          2;
+  SCLK   ,     io    ,       3    ,          3;
+  CSB    ,     io    ,       4    ,          4;
+  OSC    ,     io    ,       5    ,          5;
+  RST    ,     io    ,       6    ,          6;
+
+@@END_PIN_DEFINE_TABLE
+
+
+@@PIN_GROUP_TABLE
+//PIN_GROUP_NAME   PIN_NO
+  ALLPINS,         [MISO+MOSI+SCLK+CSB+OSC+RST];
+
+@@END_PIN_GROUP_TABLE
+
+
+@@BIN_MAP
+//SOFTWARE_BIN  HARDWARE_BIN  fail(0,1)  ink/sort(0~7)
+              1,           1,         1,             0;
+              2,           2,         0,             1;
+
+@@END_BIN_MAP
+
+
+@@SOFTWARE_BIN_GOOD_DVC
+  GOOD1=1;
+
+@@END_SOFTWARE_BIN_GOOD_DVC

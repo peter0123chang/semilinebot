@@ -1,0 +1,21 @@
+@@TIMING_DEFINE
+  @@GROUP_1
+    @@AC_SET_1  //1MHz vector rate -> SCLK = 250kHz (4 vectors per SPI bit)
+      [NAME=G1S1]
+        [TS]
+          PERIOD             = 1000ns;
+          ALLPINS:  {DRV_RS  = 100ns}
+                    {DRV_FL  = 600ns}
+
+        [END_TS]
+
+        [FMT]
+          ALLPINS:  {DRV_FMT = NRZ}
+
+        [END_FMT]
+
+    @@END_AC_SET_1
+
+  @@END_GROUP_1
+
+@@END_TIMING_DEFINE

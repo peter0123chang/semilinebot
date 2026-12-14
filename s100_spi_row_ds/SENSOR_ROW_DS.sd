@@ -1,0 +1,120 @@
+HEAD[PIN_NAME]:
+MISO,MOSI,SCLK,CSB,OSC,RST;
+END_HEAD;
+
+@@PATTERN_DEFINE
+ //MMSCOR
+ //IOCSSS
+ //SSLBCT
+ //OIK
+   XXXXXX;//DUMMY
+   XXXXXX;//DUMMY
+   XXXXXX;//DUMMY
+   XXXXXX;//DUMMY
+ST:L001X0; RPT 5;//CSB=1, RST=0 (reset)
+L001X1; RPT 10;//RST=1 release reset, CSB=1 idle
+L100X1;//bit23 W=1 setup
+L100X1;//bit23 W=1 setup
+L110X1;//bit23 W=1 SCLK rise
+L110X1;//bit23 W=1 SCLK rise
+L000X1;//bit22 setup
+L000X1;//bit22 setup
+L010X1;//bit22 SCLK rise
+L010X1;//bit22 SCLK rise
+L000X1;//bit21 setup
+L000X1;//bit21 setup
+L010X1;//bit21 SCLK rise
+L010X1;//bit21 SCLK rise
+L000X1;//bit20 setup
+L000X1;//bit20 setup
+L010X1;//bit20 SCLK rise
+L010X1;//bit20 SCLK rise
+L000X1;//bit19 setup
+L000X1;//bit19 setup
+L010X1;//bit19 SCLK rise
+L010X1;//bit19 SCLK rise
+L000X1;//bit18 setup
+L000X1;//bit18 setup
+L010X1;//bit18 SCLK rise
+L010X1;//bit18 SCLK rise
+L000X1;//bit17 setup
+L000X1;//bit17 setup
+L010X1;//bit17 SCLK rise
+L010X1;//bit17 SCLK rise
+ROW_W:L000X1; PTN_TRIG 0001;//bit16 ROW[5] setup
+L000X1; PTN_TRIG 0001;//bit16 ROW[5] setup
+L010X1; PTN_TRIG 0001;//bit16 ROW[5] SCLK rise
+L010X1; PTN_TRIG 0001;//bit16 ROW[5] SCLK rise
+L000X1; PTN_TRIG 0001;//bit15 ROW[4] setup
+L000X1; PTN_TRIG 0001;//bit15 ROW[4] setup
+L010X1; PTN_TRIG 0001;//bit15 ROW[4] SCLK rise
+L010X1; PTN_TRIG 0001;//bit15 ROW[4] SCLK rise
+L000X1; PTN_TRIG 0001;//bit14 ROW[3] setup
+L000X1; PTN_TRIG 0001;//bit14 ROW[3] setup
+L010X1; PTN_TRIG 0001;//bit14 ROW[3] SCLK rise
+L010X1; PTN_TRIG 0001;//bit14 ROW[3] SCLK rise
+L000X1; PTN_TRIG 0001;//bit13 ROW[2] setup
+L000X1; PTN_TRIG 0001;//bit13 ROW[2] setup
+L010X1; PTN_TRIG 0001;//bit13 ROW[2] SCLK rise
+L010X1; PTN_TRIG 0001;//bit13 ROW[2] SCLK rise
+L000X1; PTN_TRIG 0001;//bit12 ROW[1] setup
+L000X1; PTN_TRIG 0001;//bit12 ROW[1] setup
+L010X1; PTN_TRIG 0001;//bit12 ROW[1] SCLK rise
+L010X1; PTN_TRIG 0001;//bit12 ROW[1] SCLK rise
+L000X1; PTN_TRIG 0001;//bit11 ROW[0] setup
+L000X1; PTN_TRIG 0001;//bit11 ROW[0] setup
+L010X1; PTN_TRIG 0001;//bit11 ROW[0] SCLK rise
+L010X1; PTN_TRIG 0001;//bit11 ROW[0] SCLK rise
+L000X1;//bit10 setup
+L000X1;//bit10 setup
+L010X1;//bit10 SCLK rise
+L010X1;//bit10 SCLK rise
+L000X1;//bit9 setup
+L000X1;//bit9 setup
+L010X1;//bit9 SCLK rise
+L010X1;//bit9 SCLK rise
+L000X1;//bit8 setup
+L000X1;//bit8 setup
+L010X1;//bit8 SCLK rise
+L010X1;//bit8 SCLK rise
+L000X1;//bit7 setup
+L000X1;//bit7 setup
+L010X1;//bit7 SCLK rise
+L010X1;//bit7 SCLK rise
+L000X1;//bit6 setup
+L000X1;//bit6 setup
+L010X1;//bit6 SCLK rise
+L010X1;//bit6 SCLK rise
+DS_W:L000X1; PTN_TRIG 0010;//bit5 DS[5] setup
+L000X1; PTN_TRIG 0010;//bit5 DS[5] setup
+L010X1; PTN_TRIG 0010;//bit5 DS[5] SCLK rise
+L010X1; PTN_TRIG 0010;//bit5 DS[5] SCLK rise
+L000X1; PTN_TRIG 0010;//bit4 DS[4] setup
+L000X1; PTN_TRIG 0010;//bit4 DS[4] setup
+L010X1; PTN_TRIG 0010;//bit4 DS[4] SCLK rise
+L010X1; PTN_TRIG 0010;//bit4 DS[4] SCLK rise
+L000X1; PTN_TRIG 0010;//bit3 DS[3] setup
+L000X1; PTN_TRIG 0010;//bit3 DS[3] setup
+L010X1; PTN_TRIG 0010;//bit3 DS[3] SCLK rise
+L010X1; PTN_TRIG 0010;//bit3 DS[3] SCLK rise
+L000X1; PTN_TRIG 0010;//bit2 DS[2] setup
+L000X1; PTN_TRIG 0010;//bit2 DS[2] setup
+L010X1; PTN_TRIG 0010;//bit2 DS[2] SCLK rise
+L010X1; PTN_TRIG 0010;//bit2 DS[2] SCLK rise
+L000X1; PTN_TRIG 0010;//bit1 DS[1] setup
+L000X1; PTN_TRIG 0010;//bit1 DS[1] setup
+L010X1; PTN_TRIG 0010;//bit1 DS[1] SCLK rise
+L010X1; PTN_TRIG 0010;//bit1 DS[1] SCLK rise
+L000X1; PTN_TRIG 0010;//bit0 DS[0] setup
+L000X1; PTN_TRIG 0010;//bit0 DS[0] setup
+L010X1; PTN_TRIG 0010;//bit0 DS[0] SCLK rise
+L010X1; PTN_TRIG 0010;//bit0 DS[0] SCLK rise
+L000X1;
+L000X1;
+L100X1;
+L100X1;
+L101X1; RPT 20;//CSB=1 end of frame
+SP:L101X1;
+L101X1;CONT;
+
+@@END_PATTERN_DEFINE
