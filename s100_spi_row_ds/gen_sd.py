@@ -8,8 +8,8 @@
   all other bits = 0
 
 Pin order: MISO,MOSI,SCLK,CSB,OSC,RST
-The frame part of the original "RPT 2" vectors is written out as 2 explicit
-lines so every pattern-memory word maps to exactly one cycle, which is what
+Each SPI bit = 2 vectors (setup, SCLK high), no RPT inside the frame, so
+every pattern-memory word is one cycle, which is what
 LOGIC_WRITE_PATTERN_MEMORY counts with LABEL:N.
 
 Usage:
@@ -20,7 +20,7 @@ import sys
 
 ROW_BITS = range(16, 10, -1)   # 16..11
 DS_BITS = range(5, -1, -1)     # 5..0
-RPT = 2                        # original RPT count per half bit
+RPT = 1                        # one vector per half bit (no RPT 2)
 
 
 def frame_word(row, ds):
@@ -34,8 +34,8 @@ def build(row=0, ds=0, dynamic=True, name="SENSOR_ROW_DS"):
            "@@PATTERN_DEFINE",
            " //MMSCOR", " //IOCSSS", " //SSLBCT", " //OIK"]
     out += ["   XXXXXX;//DUMMY"] * 4
-    out.append("ST:L001X0; RPT 5;//CSB=1, RST=0 (reset)")
-    out.append("L001X1; RPT 10;//RST=1 release reset, CSB=1 idle")
+    out.append("ST:L001X0; RPT 5;")
+    out.append("   L001X1; RPT 10;")
     for bit in range(23, -1, -1):
         b = (word >> bit) & 1
         if bit in ROW_BITS:
@@ -48,17 +48,20 @@ def build(row=0, ds=0, dynamic=True, name="SENSOR_ROW_DS"):
             trig = ""
         lines = [f"L{b}00X1;"] * RPT + [f"L{b}10X1;"] * RPT   # setup, SCLK high
         for i, v in enumerate(lines):
-            label = ""
+            label = "   "
             if dynamic and i == 0 and bit == start:
-                label = "ROW_W:" if tag == "ROW" else "DS_W:"
-            note = f"//bit{bit}" + (f" {tag}[{bit - (11 if tag == 'ROW' else 0)}]" if tag else "")
-            if bit == 23:
-                note += " W=1"
-            note += " setup" if i < RPT else " SCLK rise"
+                label = "ROW_W:" if tag == "ROW" else "DS_W: "
+            note = ""
+            if i == len(lines) - 1:
+                note = f" //SPI BIT[{bit}]"
+                if bit == 23:
+                    note += " W=1"
+                if tag:
+                    note += f" {tag}[{bit - (11 if tag == 'ROW' else 0)}]"
             out.append(f"{label}{v}{trig}{note}")
-    out += ["L000X1;"] * RPT
-    out += ["L100X1;"] * RPT
-    out.append("L101X1; RPT 20;//CSB=1 end of frame")
+    out += ["   L000X1;"] * RPT
+    out += ["   L100X1;"] * RPT
+    out.append("   L101X1; RPT 20;")
     out.append("SP:L101X1;")
     out.append("L101X1;CONT;")
     out += ["", "@@END_PATTERN_DEFINE", ""]

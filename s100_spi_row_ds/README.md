@@ -10,7 +10,7 @@ Files: `SENSOR_ROW_DS.prj/.prg/.sd/.hed/.tim`. `gen_sd.py` rebuilds the pattern
 (`--static ROW DS` writes a fixed pattern for debugging). `verify.py` emulates the
 pattern writes for all 2880 combinations and checks the decoded SPI word.
 
-Each SPI bit takes 4 pattern-memory words: the original `RPT 2` setup and
-`RPT 2` SCLK-high vectors, written out as single lines. Each data bit is repeated
-4 times: 6 bits x 4 = `BIT_COUNT=24`. The triggers are `SYS_PTN_TRIG1` (ROW_W)
+Each SPI bit takes 2 pattern-memory words (setup + SCLK high, no `RPT`), as in
+the updated `SENSOR_ROW0DS0.sd`. Each data bit is repeated 2 times:
+6 bits x 2 = `BIT_COUNT=12`, range `LABEL ~ LABEL:11`. The triggers are `SYS_PTN_TRIG1` (ROW_W)
 and `SYS_PTN_TRIG2` (DS_W), so no spare pin is needed.
