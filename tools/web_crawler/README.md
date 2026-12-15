@@ -68,6 +68,18 @@ Start at the documentation page `.../com.verigy.itee.help.smartest.ui.latest/956
 
 So it has nothing to back up, and the confirmation window says so.
 
+## Eclipse help sites (`.../index.jsp`)
+
+Many online manuals, such as `https://onlinetdc.advantest.com/t6k-r300_01/index.jsp` and the V93000 help, are **Eclipse help sites** (InfoCenter). Their `index.jsp` is a JavaScript program with almost no normal links, so a plain crawl of it finds nothing to download.
+
+When the start page is such an `index.jsp`, the crawler detects it (`[INFO] Eclipse help site found` in the log):
+- It reads the site's table of contents through the pages it offers for browsers without JavaScript: `nav/…` (HTML) and `advanced/tocfragment` (XML, opened book by book). These show as `[TOC]` in the log. They are read for links but not saved, and they don't use up "Max depth".
+- It saves every topic page under `topic/<book>/…`, with its images, PDFs and other files.
+- It turns topic links such as `index.jsp?topic=/x`, `nftopic/x` or `x.htm?cp=1_2` into the plain topic file, so each topic is downloaded once.
+- It does not follow the help system's own pages (search, print, `basic/…`, other `.jsp` pages). They hold no content of their own, and following them could download the same pages endlessly.
+
+In the browser window, **Back up from this page** on a topic inside the help viewer (`index.jsp#topic/…`) asks whether to back up the **whole help site** or **only that book**.
+
 ## Resume after a stop or crash
 
 With **Resume** on (the default), you can stop the crawl, close the program or lose the connection, then start the crawl again later:

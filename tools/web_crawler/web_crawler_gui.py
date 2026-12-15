@@ -27,7 +27,7 @@ import threading
 import time
 from collections import deque
 from html.parser import HTMLParser
-from urllib.parse import unquote, urldefrag, urljoin, urlparse
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlparse
 
 import requests
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
@@ -156,6 +156,10 @@ class SubdirCrawler:
         self.files_skipped = 0     # complete from an earlier run: not downloaded again
         self.bytes_skipped = 0
         self.files_resumed = 0     # interrupted downloads that were continued
+        # Eclipse help sites (InfoCenter, ".../index.jsp"): crawl their table of
+        # contents instead of the JavaScript user interface. Set by open_start().
+        self.eclipse_root = None
+        self.optional = set()      # extra start points: a failure there is not an error
         self.state = {"version": 1, "done": {}}
         self._state_changes = 0
         self._state_saved_at = 0.0
@@ -171,12 +175,68 @@ class SubdirCrawler:
     def _normalize(self, link, page_url):
         if link.startswith(("mailto:", "javascript:", "tel:", "data:", "#")):
             return None
-        url = urldefrag(urljoin(page_url, link))[0]
+        url = urldefrag(urljoin(page_url, html.unescape(link)))[0]
         # Skip directory-listing sort links such as "?C=N;O=D".
         parsed = urlparse(url)
         if parsed.query and re.fullmatch(r"C=[A-Z];O=[AD]", parsed.query):
             return None
+        if self.eclipse_root:
+            return self._eclipse_normalize(url)
         return url
+
+    # -- Eclipse help (InfoCenter) -----------------------------------------
+    ECLIPSE_MARKERS = (b"org.eclipse.help", b"advanced/content.jsp", b"tocView.jsp",
+                       b"helpview", b"basic/content.jsp")
+
+    def _detect_eclipse(self, url, body):
+        """Help root (".../") if `url` is the entry page of an Eclipse help site."""
+        path = urlparse(url).path
+        if path.endswith("/index.jsp") or (
+                path.endswith("/") and any(m in body for m in self.ECLIPSE_MARKERS)):
+            return url.split("?", 1)[0].rsplit("/", 1)[0] + "/"
+        return None
+
+    def _eclipse_normalize(self, url):
+        """Keep only topic files and table-of-contents pages of the help site."""
+        root = self.eclipse_root
+        url = eclipse_topic_url(url)                      # index.jsp?topic=... -> topic
+        if not url.startswith(root):
+            return url                                    # other folders: normal rules
+        rel = url[len(root):]
+        for alias in ("nftopic/", "ntopic/", "rtopic/"):  # same files, other viewers
+            if rel.startswith(alias):
+                rel = "topic/" + rel[len(alias):]
+        rel_path = rel.split("?", 1)[0]
+        if rel_path.startswith("topic/"):
+            return root + rel_path                        # drop ?cp=..., ?lang=... etc.
+        if rel_path == "nav" or rel_path.startswith(("nav/", "advanced/tocfragment")):
+            return root + rel
+        return None   # search, print, index, basic/ ...: help-system pages, not content
+
+    def _eclipse_nav(self, url):
+        """True for table-of-contents / user-interface pages (read, not saved)."""
+        if not self.eclipse_root or not url.startswith(self.eclipse_root):
+            return False
+        return not url[len(self.eclipse_root):].startswith("topic/")
+
+    def _eclipse_toc_children(self, body, page_url):
+        """Extra tocfragment requests that open the books / chapters listed in a
+        tocfragment XML answer (the help viewer loads these with JavaScript)."""
+        q = urlparse(page_url).query
+        toc = re.search(r"(?:^|&)toc=([^&]+)", q)
+        base = self.eclipse_root + "advanced/tocfragment"
+        out = []
+        for tag in re.findall(rb"<node\b[^>]*>", body):
+            attrs = dict((k.decode(), html.unescape(v.decode("utf-8", "replace")))
+                         for k, v in re.findall(rb'(\w+)="([^"]*)"', tag))
+            node_id = attrs.get("id")
+            if not node_id or attrs.get("is_leaf") == "true":
+                continue
+            if toc:
+                out.append(f"{base}?toc={toc.group(1)}&path={quote(node_id)}")
+            elif node_id.startswith("/"):
+                out.append(f"{base}?toc={quote(node_id, safe='')}")
+        return out
 
     def _match_prefix(self, url):
         for pre in self.prefixes:
@@ -331,7 +391,8 @@ class SubdirCrawler:
             nxt = self._normalize(link, page_url)
             if nxt and nxt not in seen and self._in_scope(nxt):
                 seen.add(nxt)
-                todo.append((nxt, depth + 1))
+                # Table-of-contents pages of a help site do not use up the depth.
+                todo.append((nxt, depth if self._eclipse_nav(nxt) else depth + 1))
 
     # -- login -------------------------------------------------------------
     def _http_auth_retry(self, resp, url):
@@ -550,6 +611,13 @@ class SubdirCrawler:
                          "not followed.")
                 outside_forward = target
             links = []
+            root = self._detect_eclipse(final_url, body) if is_html else None
+            if root:
+                self.eclipse_root = root
+                if not self._in_scope(root):
+                    self.prefixes.append(root)
+                self.log(f"[INFO] Eclipse help site found ({root}): its table of contents "
+                         "is read instead of the JavaScript pages.")
             if is_html:
                 parser = LinkExtractor()
                 parser.feed(body.decode(resp.encoding or "utf-8", "replace"))
@@ -568,6 +636,10 @@ class SubdirCrawler:
                 check.message = (f"The server says '{title}'. This address is not a real page "
                                  "(it has nothing to back up). Use the documentation start "
                                  "page instead.")
+            elif self.eclipse_root:
+                check.message = ("Logged in. This is an Eclipse help site: its table of "
+                                 "contents (nav/ and advanced/tocfragment) will be followed to "
+                                 "every topic, instead of this JavaScript page.")
             elif is_html and not links:
                 check.message = "Logged in, but this page has no links into the folder."
             else:
@@ -599,6 +671,13 @@ class SubdirCrawler:
 
         todo = deque([(start.url, 0)])
         seen = {start.url}
+        if self.eclipse_root:
+            for extra in ("nav", "advanced/tocfragment"):
+                u = self.eclipse_root + extra
+                if u not in seen:
+                    seen.add(u)
+                    self.optional.add(u)
+                    todo.append((u, 0))
         done = set()     # final URLs already processed (after redirects)
         retries = {}     # url -> times re-queued after a broken download
 
@@ -653,6 +732,10 @@ class SubdirCrawler:
 
                 with resp:
                     if resp.status_code >= 400:
+                        if url in self.optional:
+                            self.log(f"[INFO] {url}: not offered by this server "
+                                     f"(HTTP {resp.status_code})")
+                            continue
                         self.errors += 1
                         self.log(f"[HTTP {resp.status_code}] {url}")
                         continue
@@ -666,6 +749,26 @@ class SubdirCrawler:
 
                     ctype = resp.headers.get("Content-Type", "").lower()
                     is_html = "text/html" in ctype or "application/xhtml" in ctype
+
+                    if self._eclipse_nav(final_url):
+                        # Help-site navigation (index.jsp, nav/, tocfragment XML):
+                        # follow its links, but do not save it.
+                        try:
+                            body = resp.content
+                        except requests.RequestException as exc:
+                            self.log(f"[ERROR] {url}: {exc}")
+                            continue
+                        if depth < self.max_depth:
+                            self._queue_links(body, resp.encoding or "utf-8", final_url,
+                                              depth, todo, seen)
+                            if "tocfragment" in final_url:
+                                for u in self._eclipse_toc_children(body, final_url):
+                                    if u not in seen:
+                                        seen.add(u)
+                                        self.optional.add(u)
+                                        todo.append((u, depth))
+                        self.log(f"[TOC] {final_url}")
+                        continue
 
                     try:
                         if is_html:

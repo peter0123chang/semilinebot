@@ -356,6 +356,20 @@ class CrawlerWindow(QMainWindow):
         if not start.lower().startswith(("http://", "https://")):
             QMessageBox.warning(self, "No page", "Open the page in the browser first.")
             return
+        shown = self.view.url().toString()
+        if urlparse(shown).path.endswith("/index.jsp") and start != shown:
+            # Eclipse help viewer showing one topic: whole site or only this book?
+            root_index = shown.split("#", 1)[0].split("?", 1)[0]
+            answer = QMessageBox.question(
+                self, "Eclipse help site",
+                "The browser shows a topic inside an Eclipse help site.\n\n"
+                f"Yes = back up the WHOLE help site (all books):\n{root_index}\n\n"
+                f"No = back up only this book:\n{start.rsplit('/', 1)[0]}/",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+            if answer == QMessageBox.Cancel:
+                return
+            if answer == QMessageBox.Yes:
+                start = root_index
         if self.view.url().scheme().startswith("http") and not self.load_ok:
             if QMessageBox.question(
                     self, "Page not loaded",
