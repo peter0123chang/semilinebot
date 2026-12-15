@@ -357,19 +357,23 @@ class CrawlerWindow(QMainWindow):
             QMessageBox.warning(self, "No page", "Open the page in the browser first.")
             return
         shown = self.view.url().toString()
-        if urlparse(shown).path.endswith("/index.jsp") and start != shown:
-            # Eclipse help viewer showing one topic: whole site or only this book?
+        if urlparse(shown).path.endswith("/index.jsp") and urlparse(shown).fragment:
+            # Eclipse help viewer showing one topic or section: the crawler reads
+            # the address as shown (#topic/...?cp=..., #nav/...).
             root_index = shown.split("#", 1)[0].split("?", 1)[0]
+            frag = urlparse(shown).fragment
+            part = (f"only this section of the table of contents ({frag})"
+                    if frag.startswith("nav") else
+                    f"only this book ({start.split('/topic/', 1)[-1].split('/', 1)[0]})")
             answer = QMessageBox.question(
                 self, "Eclipse help site",
-                "The browser shows a topic inside an Eclipse help site.\n\n"
+                "The browser shows a page inside an Eclipse help site.\n\n"
                 f"Yes = back up the WHOLE help site (all books):\n{root_index}\n\n"
-                f"No = back up only this book:\n{start.rsplit('/', 1)[0]}/",
+                f"No = back up {part}",
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
             if answer == QMessageBox.Cancel:
                 return
-            if answer == QMessageBox.Yes:
-                start = root_index
+            start = root_index if answer == QMessageBox.Yes else shown
         if self.view.url().scheme().startswith("http") and not self.load_ok:
             if QMessageBox.question(
                     self, "Page not loaded",

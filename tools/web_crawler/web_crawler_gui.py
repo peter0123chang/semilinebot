@@ -68,6 +68,21 @@ class LinkExtractor(HTMLParser):
                 self.links.append(value.strip())
 
 
+class _Session(requests.Session):
+    """requests.Session that keeps https when a server redirects to plain http
+    on the same host (some help servers build absolute http:// redirects behind
+    an https proxy; port 80 is often closed)."""
+
+    def get_redirect_target(self, resp):
+        target = super().get_redirect_target(resp)
+        if target and resp.url.startswith("https://"):
+            loc = urljoin(resp.url, target)
+            if loc.startswith("http://") and \
+                    urlparse(loc).netloc == urlparse(resp.url).netloc:
+                return "https://" + loc[len("http://"):]
+        return target
+
+
 class FormExtractor(HTMLParser):
     """Collects <form> elements with their action, method and input fields."""
 
@@ -108,16 +123,33 @@ class SubdirCrawler:
                  resume=True):
         if not base_url.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
-        # Make sure the base ends with '/' so it acts as a directory prefix.
-        base_url = urldefrag(base_url)[0]
-        if not base_url.endswith("/"):
-            # https://host/dir  -> treat as directory https://host/dir/
-            last = urlparse(base_url).path.rsplit("/", 1)[-1]
-            if "." not in last:
-                base_url += "/"
-        self.start_url = base_url
-        prefix = base_url if base_url.endswith("/") else base_url.rsplit("/", 1)[0] + "/"
-        self.prefixes = [prefix]  # grows if the site redirects to another host name
+        # Eclipse help sites (InfoCenter, ".../index.jsp"): crawl their table of
+        # contents instead of the JavaScript user interface.
+        self.eclipse_root = None   # help root, e.g. https://host/t6k-r300_01/
+        self.nav_subtree = None    # only this part of the table of contents, e.g. "0_0"
+        self.eclipse_seeds = []    # extra start points (table-of-contents pages)
+        self.eclipse_kind = None   # "root", "nav" or "topic" (see eclipse_start)
+        self.optional = set()      # extra start points: a failure there is not an error
+        info = eclipse_start(base_url)
+        if info:
+            # index.jsp, index.jsp#nav/0_0, index.jsp#topic/..., .../nav/0_0 ...
+            self.eclipse_root = info["root"]
+            self.nav_subtree = info["subtree"]
+            self.eclipse_seeds = info["seeds"]
+            self.eclipse_kind = info["kind"]
+            self.start_url = info["start"]
+            self.prefixes = [info["scope"]]
+        else:
+            # Make sure the base ends with '/' so it acts as a directory prefix.
+            base_url = urldefrag(base_url)[0]
+            if not base_url.endswith("/"):
+                # https://host/dir  -> treat as directory https://host/dir/
+                last = urlparse(base_url).path.rsplit("/", 1)[-1]
+                if "." not in last:
+                    base_url += "/"
+            self.start_url = base_url
+            prefix = base_url if base_url.endswith("/") else base_url.rsplit("/", 1)[0] + "/"
+            self.prefixes = [prefix]  # grows if the site redirects to another host name
         self.out_dir = out_dir
         self.max_depth = max_depth
         self.save_html = save_html
@@ -131,7 +163,7 @@ class SubdirCrawler:
         self.password = password
         self.auth_type = auth_type
 
-        self.session = requests.Session()
+        self.session = _Session()
         self.session.headers["User-Agent"] = USER_AGENT
         self.session.verify = verify_ssl
         # Browser cookies go into the cookie jar (not a fixed header) so they
@@ -156,10 +188,6 @@ class SubdirCrawler:
         self.files_skipped = 0     # complete from an earlier run: not downloaded again
         self.bytes_skipped = 0
         self.files_resumed = 0     # interrupted downloads that were continued
-        # Eclipse help sites (InfoCenter, ".../index.jsp"): crawl their table of
-        # contents instead of the JavaScript user interface. Set by open_start().
-        self.eclipse_root = None
-        self.optional = set()      # extra start points: a failure there is not an error
         self.state = {"version": 1, "done": {}}
         self._state_changes = 0
         self._state_saved_at = 0.0
@@ -209,9 +237,26 @@ class SubdirCrawler:
         rel_path = rel.split("?", 1)[0]
         if rel_path.startswith("topic/"):
             return root + rel_path                        # drop ?cp=..., ?lang=... etc.
-        if rel_path == "nav" or rel_path.startswith(("nav/", "advanced/tocfragment")):
+        if rel_path == "nav" or rel_path.startswith("nav/"):
+            node = rel_path[4:]
+            if self.nav_subtree and not (node == self.nav_subtree
+                                         or node.startswith(self.nav_subtree + "_")):
+                return None                               # outside the chosen section
+            return root + rel_path
+        if rel_path.startswith("advanced/tocfragment") and not self.nav_subtree \
+                and self.eclipse_kind == "root":
             return root + rel
         return None   # search, print, index, basic/ ...: help-system pages, not content
+
+    def _eclipse_cp_nav(self, link, page_url):
+        """nav/<node> page for a help-site link carrying ?cp=<node>, or None."""
+        if not self.eclipse_root or "cp=" not in link:
+            return None
+        url = urljoin(page_url, html.unescape(link))
+        if not url.startswith(self.eclipse_root):
+            return None
+        m = re.search(r"[?&]cp=([\d_]+)", url.split("#", 1)[0])
+        return self._eclipse_normalize(self.eclipse_root + "nav/" + m.group(1)) if m else None
 
     def _eclipse_nav(self, url):
         """True for table-of-contents / user-interface pages (read, not saved)."""
@@ -245,7 +290,11 @@ class SubdirCrawler:
         return None
 
     def _in_scope(self, url):
-        return self._match_prefix(url) is not None
+        if self._match_prefix(url) is not None:
+            return True
+        # Table-of-contents pages of a help site are followed (not saved) even
+        # when only one book is backed up.
+        return bool(self.eclipse_root) and url.startswith(self.eclipse_root + "nav")
 
     def _wanted_ext(self, url):
         if not self.extensions:
@@ -255,6 +304,10 @@ class SubdirCrawler:
 
     def _local_path(self, url, is_html):
         pre = self._match_prefix(url)
+        if self.eclipse_root and url.startswith(self.eclipse_root):
+            # Help sites: always "topic/<book>/...", whether the whole site, one
+            # section or one book is backed up, so the backups fit together.
+            pre = self.eclipse_root
         rel = url[len(pre):] if pre else ""
         rel = urlparse(rel).path  # drop query string
         parts = [unquote(p) for p in rel.split("/") if p not in ("", ".", "..")]
@@ -393,6 +446,13 @@ class SubdirCrawler:
                 seen.add(nxt)
                 # Table-of-contents pages of a help site do not use up the depth.
                 todo.append((nxt, depth if self._eclipse_nav(nxt) else depth + 1))
+            # Help site: a topic link "...?cp=0_0_3" names its table-of-contents
+            # node; nav/0_0_3 lists that book's chapters.
+            nav = self._eclipse_cp_nav(link, page_url)
+            if nav and nav not in seen and self._in_scope(nav):
+                seen.add(nav)
+                self.optional.add(nav)
+                todo.append((nav, depth))
 
     # -- login -------------------------------------------------------------
     def _http_auth_retry(self, resp, url):
@@ -611,13 +671,23 @@ class SubdirCrawler:
                          "not followed.")
                 outside_forward = target
             links = []
-            root = self._detect_eclipse(final_url, body) if is_html else None
-            if root:
-                self.eclipse_root = root
-                if not self._in_scope(root):
-                    self.prefixes.append(root)
-                self.log(f"[INFO] Eclipse help site found ({root}): its table of contents "
-                         "is read instead of the JavaScript pages.")
+            root = None
+            if is_html and not self.eclipse_root:
+                root = self._detect_eclipse(final_url, body)
+                if root:
+                    self.eclipse_root = root
+                    self.eclipse_kind = "root"
+                    self.eclipse_seeds = [root + "advanced/tocfragment", root + "nav/0"]
+                    if not self._in_scope(root):
+                        self.prefixes.append(root)
+            if self.eclipse_root and not getattr(self, "_eclipse_logged", False):
+                self._eclipse_logged = True
+                part = {"root": "the whole help site",
+                        "nav": f"the section nav/{self.nav_subtree or ''} of the table of "
+                               f"contents",
+                        "topic": f"the book {self.prefixes[0]}"}[self.eclipse_kind]
+                self.log(f"[INFO] Eclipse help site ({self.eclipse_root}): backing up "
+                         f"{part}.")
             if is_html:
                 parser = LinkExtractor()
                 parser.feed(body.decode(resp.encoding or "utf-8", "replace"))
@@ -637,9 +707,17 @@ class SubdirCrawler:
                                  "(it has nothing to back up). Use the documentation start "
                                  "page instead.")
             elif self.eclipse_root:
-                check.message = ("Logged in. This is an Eclipse help site: its table of "
-                                 "contents (nav/ and advanced/tocfragment) will be followed to "
-                                 "every topic, instead of this JavaScript page.")
+                check.message = {
+                    "root": "Logged in. This is an Eclipse help site: its whole table of "
+                            "contents (nav/ and advanced/tocfragment) will be followed to "
+                            "every topic, instead of this JavaScript page.",
+                    "nav": f"Logged in. Eclipse help site: only the table-of-contents section "
+                           f"nav/{self.nav_subtree or ''} and the topics in it are backed up.",
+                    "topic": f"Logged in. Eclipse help site: the book {self.prefixes[0]} is "
+                             f"backed up" + (f", using its table of contents "
+                                             f"nav/{self.nav_subtree}" if self.nav_subtree
+                                             else "") + ".",
+                }[self.eclipse_kind]
             elif is_html and not links:
                 check.message = "Logged in, but this page has no links into the folder."
             else:
@@ -672,8 +750,7 @@ class SubdirCrawler:
         todo = deque([(start.url, 0)])
         seen = {start.url}
         if self.eclipse_root:
-            for extra in ("nav", "advanced/tocfragment"):
-                u = self.eclipse_root + extra
+            for u in self.eclipse_seeds:
                 if u not in seen:
                     seen.add(u)
                     self.optional.add(u)
@@ -740,6 +817,13 @@ class SubdirCrawler:
                         self.log(f"[HTTP {resp.status_code}] {url}")
                         continue
                     final_url = urldefrag(resp.url)[0]
+                    if "page_not_found" in final_url:
+                        if url in self.optional:
+                            self.log(f"[INFO] {url}: not offered by this server")
+                        else:
+                            self.log(f"[MISSING] {url}  (server says the page does not "
+                                     "exist; not saved)")
+                        continue
                     if not self._in_scope(final_url):
                         self.log(f"[SKIP] redirected out of scope: {final_url}")
                         continue
@@ -952,6 +1036,62 @@ def browser_login(url, done, cancel, verify_ssl=True):
                     "path": c.get("path", "/")} for c in context.cookies()]
         browser.close()
     return ("ok", eclipse_topic_url(page_url), cookies)
+
+
+def eclipse_start(url):
+    """
+    Read an Eclipse help (InfoCenter) address. Returns None for other sites, or
+    a dict: root (help root), kind, start (page to fetch first), scope (folder
+    to back up), subtree (table-of-contents node, e.g. "0_0") and seeds.
+
+      .../index.jsp                          kind "root":  the whole help site
+      .../index.jsp#nav/0_0,  .../nav/0_0    kind "nav":   that section only
+      .../index.jsp#topic/book/x.htm?cp=0_0_0,
+      .../index.jsp?topic=/book/x.htm,
+      .../topic/book/x.htm?cp=0_0_0          kind "topic": that book (folder topic/book/)
+    """
+    p = urlparse(url.strip())
+    host = f"{p.scheme}://{p.netloc}"
+    frag, path = p.fragment, p.path
+
+    def nav(root, node):
+        node = (node or "").split("?", 1)[0].strip("/")
+        if not node:   # "nav" alone is not a page on most servers: whole site
+            return {"root": root, "kind": "root", "start": root + "index.jsp",
+                    "scope": root, "subtree": None,
+                    "seeds": [root + "advanced/tocfragment", root + "nav/0"]}
+        start = root + "nav" + (f"/{node}" if node else "")
+        return {"root": root, "kind": "nav", "start": start, "scope": root,
+                "subtree": node or None, "seeds": []}
+
+    def topic(root, rel):
+        rel, _, query = rel.lstrip("/").partition("?")
+        book = rel.split("/", 1)[0]
+        cp = re.search(r"(?:^|&)cp=([\d_]+)", query)
+        subtree = cp.group(1) if cp else None
+        return {"root": root, "kind": "topic", "start": root + "topic/" + rel,
+                "scope": root + "topic/" + book + "/", "subtree": subtree,
+                "seeds": [root + "nav/" + subtree] if subtree else []}
+
+    if path.endswith("/index.jsp"):
+        root = host + path.rsplit("/", 1)[0] + "/"
+        if frag == "nav" or frag.startswith("nav/"):
+            return nav(root, frag[4:])
+        m = re.match(r"topic[=/]/?(.+)", frag)
+        q = re.search(r"(?:^|&)topic=([^&]+)", p.query)
+        if m:
+            return topic(root, unquote(m.group(1)))
+        if q:
+            return topic(root, unquote(q.group(1)))
+        return {"root": root, "kind": "root", "start": root + "index.jsp", "scope": root,
+                "subtree": None, "seeds": [root + "advanced/tocfragment", root + "nav/0"]}
+    m = re.match(r"(.*?/)nav(?:/([\d_]+))?/?$", path)
+    if m:
+        return nav(host + m.group(1), m.group(2))
+    m = re.match(r"(.*?/)(?:topic|nftopic|ntopic)/([^/]+/.+)$", path)
+    if m and re.search(r"(?:^|&)cp=[\d_]+", p.query):
+        return topic(host + m.group(1), m.group(2) + "?" + p.query)
+    return None
 
 
 def eclipse_topic_url(url):

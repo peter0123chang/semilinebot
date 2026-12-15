@@ -77,8 +77,20 @@ When the start page is such an `index.jsp`, the crawler detects it (`[INFO] Ecli
 - It saves every topic page under `topic/<book>/…`, with its images, PDFs and other files.
 - It turns topic links such as `index.jsp?topic=/x`, `nftopic/x` or `x.htm?cp=1_2` into the plain topic file, so each topic is downloaded once.
 - It does not follow the help system's own pages (search, print, `basic/…`, other `.jsp` pages). They hold no content of their own, and following them could download the same pages endlessly.
+- A topic link ending in `?cp=0_0_3` names its place in the table of contents. The crawler also reads `nav/0_0_3` for it, which lists that book's chapters. This is how it walks the whole tree: `nav/0` → `nav/0_0` → `nav/0_0_0` → ….
+- A redirect to the help system's `page_not_found.html` counts as a missing page, not an error. Some servers send this redirect as plain `http://`; the crawler stays on `https://` for the same host.
 
-In the browser window, **Back up from this page** on a topic inside the help viewer (`index.jsp#topic/…`) asks whether to back up the **whole help site** or **only that book**.
+You can start from any address the help viewer shows:
+
+| Web URL | What is backed up |
+|---|---|
+| `.../index.jsp` or `.../index.jsp#nav` | the whole help site, all books |
+| `.../index.jsp#nav/0_0` or `.../nav/0_0` | only that section of the table of contents, such as `OAI_T6KOS_x64` |
+| `.../index.jsp#topic/oai_t6k_user_e/contents/pr01.htm?cp=0_0_0_1` | only that book (`topic/oai_t6k_user_e/`) |
+
+Files are always saved as `topic/<book>/…` inside the backup folder, whichever address you start from, so several runs into the same folder fit together.
+
+In the browser window, **Back up from this page** on a page inside the help viewer (`index.jsp#topic/…` or `index.jsp#nav/…`) asks whether to back up the **whole help site** (Yes) or **only that book or section** (No).
 
 ## Resume after a stop or crash
 
